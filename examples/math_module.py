@@ -1,0 +1,41 @@
+# `math` module shim coverage - a real CPython differential test. See
+# `builtinShimModuleSource`'s "math" entry in src/codegen.cpp and the
+# `pyrt::math*` functions' doc comment in runtime/pyrt.hpp: every wrapper
+# function here delegates straight to the same libm (<cmath>) CPython's
+# own C extension itself links against, so results match bit-for-bit.
+import math
+
+print(math.pi)
+print(math.e)
+print(math.tau)
+print(math.sqrt(16))
+print(math.sqrt(2))
+print(math.floor(3.7))
+print(math.ceil(3.2))
+print(math.trunc(-3.7))
+print(math.factorial(10))
+print(math.factorial(25))
+print(math.gcd(48, 18))
+print(math.gcd(0, 5))
+print(math.lcm(4, 6))
+print(math.comb(10, 3))
+print(math.perm(10, 3))
+print(math.perm(5))
+print(math.log(100, 10))
+print(math.log(math.e))
+print(math.log2(8))
+print(math.log10(1000))
+print(math.sin(0))
+print(math.cos(0))
+print(math.degrees(math.pi))
+print(math.radians(180))
+print(math.hypot(3, 4))
+print(math.hypot(1,2,3))
+print(math.isnan(float('nan')))
+print(math.isinf(float('inf')))
+print(math.isfinite(1.0))
+print(math.pow(2, 10))
+print(math.copysign(3, -1))
+print(math.dist([0,0],[3,4]))
+print(math.isclose(1.0000001, 1.0, rel_tol=1e-5))
+print(math.prod([1,2,3,4]))

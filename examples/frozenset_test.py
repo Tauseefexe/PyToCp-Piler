@@ -1,0 +1,28 @@
+a = frozenset([1, 2, 3])
+b = frozenset({2, 3, 4})
+print(a)
+print(type(a) == type(a))
+print(a | b if False else a.union(b))
+print(a.intersection(b))
+print(a.difference(b))
+print(a.symmetric_difference(b))
+print(a.issubset(frozenset([1,2,3,4])))
+print(a.issuperset(frozenset([1,2])))
+print(a.isdisjoint(frozenset([9,10])))
+print(len(a))
+print(3 in a)
+print(10 in a)
+print(a == frozenset([3,2,1]))
+print(a == {1,2,3})
+print(sorted(list(a)))
+d = {}
+d[frozenset([1,2])] = "hello"
+print(d[frozenset([2,1])])
+try:
+    a.add(5)
+except AttributeError as e:
+    print("caught", e)
+empty = frozenset()
+print(empty)
+c = a.copy()
+print(c == a)

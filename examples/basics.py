@@ -1,0 +1,8 @@
+print("Hello, World!")
+print("PyToCp-Piler")
+print(1, 2, 3)
+print(1, 2, 3, sep=", ")
+print("no newline", end="")
+print(" - continued")
+print()
+print("a", "b", "c", sep="-", end="!\n")
