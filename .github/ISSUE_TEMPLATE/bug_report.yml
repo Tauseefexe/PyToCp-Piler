@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a reproducible behavior or build problem
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: Please check the documented limits in DOCUMENTATION.md first and include a minimal reproducer where possible.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, compiler version, and Python version (if relevant)
+      placeholder: e.g. Ubuntu, g++ 14, Python 3.13
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and minimal input
+      description: Include the command you ran and the smallest source file that reproduces the issue.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior (CPython if applicable)
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include stdout, stderr, and compiler diagnostics as relevant.
+      render: text
+    validations:
+      required: true

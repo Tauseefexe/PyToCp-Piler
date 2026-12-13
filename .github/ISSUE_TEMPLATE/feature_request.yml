@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a language, runtime, or tooling improvement
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what limitation blocks it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the behavior you would expect, preferably with a short Python example.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: CPython reference and compatibility notes
+      description: If applicable, include what CPython does and any performance or compatibility trade-offs.
+    validations:
+      required: false
