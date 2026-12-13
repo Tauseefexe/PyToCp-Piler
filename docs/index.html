@@ -1,0 +1,309 @@
+---
+layout: null
+title: PyToCp-Piler — Python in. Native C++ out.
+---
+{% assign repo_url = site.github.repository_url | default: "" %}
+{% assign source_branch = site.github.source.branch | default: "main" %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="PyToCp-Piler translates a broad documented profile of Python into inspectable C++23 and native applications.">
+  <meta name="theme-color" content="#0a1324">
+  <title>PyToCp-Piler — Python in. Native C++ out.</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a1324;
+      --panel: #111e34;
+      --panel-2: #162640;
+      --ink: #edf3ff;
+      --muted: #a9bad3;
+      --line: #2a3a56;
+      --mint: #82e5c8;
+      --blue: #9cafef;
+      --gold: #f0c878;
+      --max: 1120px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: radial-gradient(ellipse at 86% -5%, #243b66 0, transparent 35%), var(--bg);
+      color: var(--ink);
+      font: 16px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    a { color: var(--mint); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    a:hover { color: #c2f8e8; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { color: #d4e1ff; }
+    .wrap { width: min(var(--max), calc(100% - 40px)); margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 20px;
+      min-height: 72px; border-bottom: 1px solid rgba(169,186,211,.15);
+    }
+    .brand { color: var(--ink); text-decoration: none; font-weight: 800; letter-spacing: -.03em; }
+    .brand span { color: var(--mint); }
+    .nav { display: flex; flex-wrap: wrap; gap: 20px; font-size: .9rem; }
+    .nav a { color: var(--muted); text-decoration: none; }
+    .nav a:hover { color: var(--ink); }
+    .hero { padding: 58px 0 42px; }
+    .hero-grid { display: grid; grid-template-columns: 1.12fr .88fr; gap: 44px; align-items: center; }
+    .eyebrow {
+      display: inline-flex; gap: 9px; align-items: center; color: var(--mint);
+      font-size: .78rem; font-weight: 800; letter-spacing: .16em; text-transform: uppercase;
+    }
+    .eyebrow::before { content: ""; width: 24px; height: 2px; background: var(--mint); }
+    h1 { max-width: 690px; margin: 14px 0 18px; font-size: clamp(2.8rem, 7vw, 5.45rem); line-height: .98; letter-spacing: -.065em; }
+    h1 .accent { color: var(--mint); }
+    .lead { max-width: 670px; color: #c1cde0; font-size: clamp(1.08rem, 2vw, 1.28rem); }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 27px 0 20px; }
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+      min-height: 46px; padding: 0 18px; border: 1px solid var(--line); border-radius: 12px;
+      color: var(--ink); font-weight: 750; text-decoration: none; background: rgba(17,30,52,.72);
+    }
+    .button.primary { color: #071522; background: var(--mint); border-color: var(--mint); }
+    .button.primary:hover { background: #aff2dd; color: #071522; }
+    .button:hover { border-color: #6b7f9f; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+    .pill { padding: 5px 10px; border: 1px solid #30415e; border-radius: 999px; color: #c6d3e6; font-size: .78rem; }
+    .pipeline {
+      position: relative; padding: 24px; border: 1px solid #30415e; border-radius: 22px;
+      background: linear-gradient(145deg, rgba(22,38,64,.92), rgba(12,22,39,.94));
+      box-shadow: 0 24px 80px rgba(0,0,0,.28);
+    }
+    .pipeline-label { margin: 0 0 18px; color: var(--muted); font-size: .76rem; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; }
+    .node { padding: 15px 16px; border: 1px solid #3a4d6b; border-radius: 14px; background: #101c31; }
+    .node-title { display: flex; justify-content: space-between; gap: 16px; font-weight: 800; }
+    .node-title span:last-child { color: var(--mint); font-size: .78rem; }
+    .node small { display: block; margin-top: 4px; color: var(--muted); }
+    .connector { height: 36px; margin: 0 auto; border-left: 2px solid #5fc9b1; width: 2px; position: relative; }
+    .connector::after { content: ""; position: absolute; bottom: 0; left: -6px; width: 10px; height: 10px; border-right: 2px solid #5fc9b1; border-bottom: 2px solid #5fc9b1; transform: rotate(45deg); }
+    .tagline { margin: 19px 0 0; color: #d7e2f2; font-size: .94rem; text-align: center; }
+    .section { padding: 54px 0; border-top: 1px solid rgba(169,186,211,.13); }
+    .section-heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 26px; }
+    h2 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); line-height: 1.1; letter-spacing: -.045em; }
+    .section-heading p { max-width: 570px; margin: 0; color: var(--muted); }
+    .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px; }
+    .card { padding: 21px; border: 1px solid var(--line); border-radius: 16px; background: rgba(17,30,52,.78); }
+    .card .icon { display: grid; place-items: center; width: 38px; height: 38px; margin-bottom: 15px; border-radius: 11px; color: var(--mint); background: #173b3a; font-weight: 900; }
+    h3 { margin: 0 0 8px; font-size: 1.08rem; }
+    .card p, .feature p { margin: 0; color: var(--muted); font-size: .94rem; }
+    .features { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; }
+    .feature { padding: 20px 21px; border-left: 2px solid #3eaa93; border-radius: 0 14px 14px 0; background: rgba(17,30,52,.68); }
+    .feature h3 { color: #dce8f8; }
+    .quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: stretch; }
+    .terminal { overflow: hidden; border: 1px solid #344661; border-radius: 16px; background: #07111f; }
+    .terminal-top { padding: 10px 14px; border-bottom: 1px solid #25334a; color: #9eb0c9; font-size: .8rem; }
+    pre { overflow-x: auto; margin: 0; padding: 18px; color: #dce8f8; font-size: .88rem; line-height: 1.75; }
+    .callout { padding: 18px 20px; border: 1px solid #6a5733; border-radius: 14px; color: #f1dfb6; background: rgba(73,55,24,.22); }
+    .callout strong { color: #ffe5a0; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 13px; margin: 24px 0; }
+    .stat { padding: 19px; border: 1px solid var(--line); border-radius: 15px; background: rgba(17,30,52,.76); }
+    .stat strong { display: block; color: var(--mint); font-size: 1.8rem; letter-spacing: -.04em; }
+    .stat span { color: var(--muted); font-size: .88rem; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; }
+    table { width: 100%; border-collapse: collapse; min-width: 670px; }
+    th, td { padding: 14px 16px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: #cbd9ee; background: #14223a; font-size: .83rem; letter-spacing: .04em; }
+    td { color: var(--muted); }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { color: var(--ink); font-weight: 800; white-space: nowrap; }
+    .repo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .tree { padding: 20px; border: 1px solid var(--line); border-radius: 15px; background: rgba(17,30,52,.72); }
+    .tree pre { padding: 0; font-size: .82rem; }
+    .resource-list { display: grid; gap: 10px; }
+    .resource-list a { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: rgba(17,30,52,.72); text-decoration: none; }
+    .resource-list a:hover { border-color: #567093; }
+    .resource-list span { color: var(--muted); font-size: .84rem; }
+    .footer { padding: 30px 0 42px; border-top: 1px solid rgba(169,186,211,.13); color: var(--muted); font-size: .88rem; }
+    .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 14px; }
+    @media (max-width: 850px) {
+      .hero-grid, .quick-grid, .repo-grid { grid-template-columns: 1fr; }
+      .hero { padding-top: 40px; }
+      .pipeline { max-width: 600px; }
+      .cards { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 580px) {
+      .wrap { width: min(var(--max), calc(100% - 28px)); }
+      .topbar { align-items: flex-start; flex-direction: column; justify-content: center; padding: 15px 0; }
+      .nav { gap: 12px; }
+      .hero { padding: 34px 0 30px; }
+      .cards, .features, .stats { grid-template-columns: 1fr; }
+      .section { padding: 42px 0; }
+      .hero-actions .button { width: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  </style>
+</head>
+<body>
+  <header class="wrap topbar">
+    <a class="brand" href="#top">PyToCp<span>-Piler</span></a>
+    <nav class="nav" aria-label="Main navigation">
+      <a href="#features">Features</a>
+      <a href="#quickstart">Quick start</a>
+      <a href="#performance">Performance</a>
+      <a href="#compare">Compare tools</a>
+      <a href="#project">Project</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="wrap hero">
+      <div class="hero-grid">
+        <div>
+          <div class="eyebrow">Ahead-of-time Python compiler</div>
+          <h1>Python in.<br><span class="accent">Native C++ out.</span></h1>
+          <p class="lead">Translate a broad, documented profile of application-level Python into inspectable C++23 and native executables—using PyToCp-Piler’s own C++ runtime, not an embedded CPython interpreter.</p>
+          <div class="hero-actions">
+            <a class="button primary" href="#quickstart">Build your first program <span aria-hidden="true">→</span></a>
+            {% if repo_url != "" %}<a class="button" href="{{ repo_url }}">View the repository</a>{% endif %}
+          </div>
+          <div class="pills" aria-label="Project highlights">
+            <span class="pill">C++23 output</span>
+            <span class="pill">Python-style dynamic values</span>
+            <span class="pill">Arbitrary-precision integers</span>
+            <span class="pill">GCC · Clang · MSVC</span>
+          </div>
+        </div>
+        <aside class="pipeline" aria-label="Compilation pipeline">
+          <p class="pipeline-label">From source to native app</p>
+          <div class="node"><div class="node-title"><span>your_program.py</span><span>PYTHON</span></div><small>Write in the documented Python feature profile</small></div>
+          <div class="connector" aria-hidden="true"></div>
+          <div class="node"><div class="node-title"><span>generated.cpp</span><span>C++23</span></div><small>Inspect, archive, or compile with your toolchain</small></div>
+          <div class="connector" aria-hidden="true"></div>
+          <div class="node"><div class="node-title"><span>native executable</span><span>APP</span></div><small>Runs on PyToCp-Piler’s C++ runtime</small></div>
+          <p class="tagline">Optional <code>--standalone</code> embeds the runtime in one generated source file.</p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2>A broad feature profile.<br>One native workflow.</h2>
+          <p>More than expressions and numeric loops: PyToCp-Piler covers a wide range of application-level language features, with feature-specific boundaries documented in the reference.</p>
+        </div>
+        <div class="cards">
+          <article class="card"><div class="icon">01</div><h3>Pythonic application code</h3><p>Functions, recursion, closures, first-class callables, classes with C3 multiple inheritance, exceptions, and context managers.</p></article>
+          <article class="card"><div class="icon">02</div><h3>Modern language constructs</h3><p>Comprehensions, lazy generators, f-strings, structural <code>match</code>, unpacking, decorators, and core <code>async</code>/<code>await</code>.</p></article>
+          <article class="card"><div class="icon">03</div><h3>Python-style values</h3><p>Dynamic runtime values and boxed arbitrary-precision integers, with checked fast helpers that preserve BigInt promotion.</p></article>
+          <article class="card"><div class="icon">04</div><h3>Selective native optimization</h3><p>Eligible direct calls can use specialized overloads; proven <code>float</code>/<code>bool</code> paths can use native C++ types.</p></article>
+          <article class="card"><div class="icon">05</div><h3>Useful native shims</h3><p>A growing set of standard-library shims, including documented coverage for modules such as <code>math</code>, <code>json</code>, <code>re</code>, <code>collections</code>, and <code>asyncio</code>.</p></article>
+          <article class="card"><div class="icon">06</div><h3>Inspectable deployment</h3><p>Emit C++ source, compile it with GCC, Clang, or MSVC, or use <code>--standalone</code> to include the runtime in one source file.</p></article>
+        </div>
+        <p class="callout" style="margin-top:18px"><strong>Scope, plainly stated:</strong> this is broad coverage, not full CPython or standard-library compatibility. Unsupported constructs and known semantic differences are tracked in the documentation.</p>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2>Start in minutes</h2>
+          <p>Build the transpiler with a C++23 toolchain. Use a CPython installation when you want to run the differential test suite.</p>
+        </div>
+        <div class="quick-grid">
+          <div class="terminal"><div class="terminal-top">Linux / macOS</div><pre><code>make native
+./build/pytocppiler run examples/basics.py
+
+# Emit C++ only
+./build/pytocppiler transpile \
+  examples/basics.py -o /tmp/basics.cpp
+
+# One generated file with the runtime embedded
+./build/pytocppiler transpile \
+  examples/basics.py --standalone -o /tmp/basics.cpp</code></pre></div>
+          <div>
+            <div class="terminal"><div class="terminal-top">Windows</div><pre><code>build.bat
+build\pytocppiler.exe run examples\basics.py</code></pre></div>
+            <p class="callout" style="margin-top:15px"><strong>Target Windows from Linux/macOS?</strong><br>Install a Windows-targeting MinGW-w64 compiler, then run <code>./build/pytocppiler build --windows examples/basics.py</code>.</p>
+          </div>
+        </div>
+        <p style="margin:18px 0 0;color:var(--muted)">Need all flags, compiler discovery, or standalone details? See the full guide from the repository links below.</p>
+      </div>
+    </section>
+
+    <section class="section" id="performance">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2>Measured performance</h2>
+          <p>One reproducible workload is useful evidence—not a universal ranking. The PGO build was trained on this exact benchmark.</p>
+        </div>
+        <div class="stats">
+          <div class="stat"><strong>0.807 s</strong><span>Generated C++ + workload-trained GCC PGO median</span></div>
+          <div class="stat"><strong>6.896 s</strong><span>CPython 3.15.2 median on the same benchmark</span></div>
+          <div class="stat"><strong>8.55×</strong><span>Observed speed ratio for this workload only</span></div>
+        </div>
+        <p class="callout"><strong>Method note:</strong> five-run sample, GCC 14.2.0, boxed-integer implementation, recursive Fibonacci plus prime counting; output matched byte-for-byte. This was not a head-to-head test against Nuitka, Cython, Pythran, or PyPy. See the benchmark notes for commands, ranges, and caveats.</p>
+      </div>
+    </section>
+
+    <section class="section" id="compare">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2>Choose the right tool</h2>
+          <p>These tools solve overlapping but different problems. Pick for the runtime, compatibility, and deployment model your project needs.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tool</th><th>A strong fit when…</th><th>PyToCp-Piler’s niche</th></tr></thead>
+            <tbody>
+              <tr><td>PyToCp-Piler</td><td>You want C++23 source and a native app built around its own C++ runtime.</td><td>Broad documented app-level features, inspectable output, Python-style values, and direct control of the C++ build.</td></tr>
+              <tr><td>Nuitka</td><td>You want to compile and distribute an existing Python application and its dependencies.</td><td>Choose PyToCp-Piler if the generated C++ artifact and non-CPython runtime model matter more.</td></tr>
+              <tr><td>Cython</td><td>You need extension modules, C/C++ interoperability, or typed performance-critical sections.</td><td>Choose PyToCp-Piler if you want an app-style translator without writing Cython-specific declarations for its supported profile.</td></tr>
+              <tr><td>Pythran</td><td>You are optimizing scientific/numerical kernels, especially NumPy-heavy code.</td><td>Choose PyToCp-Piler for a broader dynamic-value application workflow; Pythran can also emit raw C++.</td></tr>
+              <tr><td>PyPy</td><td>You want to run existing Python with a JIT and avoid an AOT C++ build.</td><td>Choose PyToCp-Piler when a generated native artifact is the goal.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="margin-top:14px;color:var(--muted)">No direct performance comparison with these alternatives has been run. PyToCp-Piler is not a universal replacement for them.</p>
+      </div>
+    </section>
+
+    <section class="section" id="project">
+      <div class="wrap">
+        <div class="section-heading">
+          <h2>A project you can explore</h2>
+          <p>Compiler sources, runtime, examples, tests, and benchmark material have separate homes. The feature reference remains the source of truth for exact behavior.</p>
+        </div>
+        <div class="repo-grid">
+          <div class="tree"><pre><code>src/
+├── cli/          command-line application
+└── compiler/     lexer, parser, code generator
+include/
+└── pytocppiler/  compiler headers
+runtime/          generated-program runtime
+examples/         demos and regression fixtures
+tests/            differential and boundary suites
+benchmark/        reproducible timing harness
+docs/             this GitHub Pages site</code></pre></div>
+          <div class="resource-list">
+            {% if repo_url != "" %}
+            <a href="{{ repo_url }}/blob/{{ source_branch }}/README.md">Repository README <span>Quickstart & project overview →</span></a>
+            <a href="{{ repo_url }}/blob/{{ source_branch }}/DOCUMENTATION.md">Full documentation <span>Language profile & limitations →</span></a>
+            <a href="{{ repo_url }}/blob/{{ source_branch }}/benchmark/README.md">Benchmark notes <span>Commands & measurements →</span></a>
+            <a href="{{ repo_url }}/blob/{{ source_branch }}/CONTRIBUTING.md">Contributing <span>Build, test, and propose changes →</span></a>
+            <a href="{{ repo_url }}/tree/{{ source_branch }}/examples">Examples <span>Feature demos and fixtures →</span></a>
+            {% else %}
+            <a href="../README.md">Repository README <span>Quickstart & project overview →</span></a>
+            <a href="../DOCUMENTATION.md">Full documentation <span>Language profile & limitations →</span></a>
+            <a href="../benchmark/README.md">Benchmark notes <span>Commands & measurements →</span></a>
+            <a href="../CONTRIBUTING.md">Contributing <span>Build, test, and propose changes →</span></a>
+            {% endif %}
+          </div>
+        </div>
+        <p class="callout" style="margin-top:20px"><strong>Publish this site:</strong> on GitHub, open <em>Settings → Pages</em>, choose <em>Deploy from a branch</em>, select the default branch and the <code>/docs</code> folder, then save.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>PyToCp-Piler · Python in. Native C++ out.</span>
+      <span>Broad, documented feature profile · C++23 output · project-specific performance data</span>
+    </div>
+  </footer>
+</body>
+</html>

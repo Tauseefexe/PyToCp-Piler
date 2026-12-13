@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc">
+  <title id="title">PyToCp-Piler: Python in, native C++ out</title>
+  <desc id="desc">A Python source file flows through PyToCp-Piler into inspectable C++23 and a native executable.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1324"/>
+      <stop offset="1" stop-color="#101e36"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#72e3c2"/>
+      <stop offset="1" stop-color="#8ca9ff"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#182842"/>
+      <stop offset="1" stop-color="#111e34"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M36 0H0V36" fill="none" stroke="#8ba3c7" stroke-opacity=".08" stroke-width="1"/>
+    </pattern>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1200" height="420" rx="30" fill="url(#bg)"/>
+  <rect width="1200" height="420" rx="30" fill="url(#grid)"/>
+  <circle cx="1000" cy="72" r="170" fill="#6284ff" opacity=".10"/>
+  <circle cx="837" cy="360" r="170" fill="#45d5b0" opacity=".08"/>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">
+    <g transform="translate(72 67)">
+      <rect x="0" y="0" width="54" height="54" rx="16" fill="url(#accent)"/>
+      <path d="M17 16h-5v22h5m20-22h5v22h-5M23 40l9-26" fill="none" stroke="#0b1729" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+      <text x="72" y="24" fill="#d6e4ff" font-size="14" font-weight="700" letter-spacing="3">PYTOCP-PILER</text>
+      <text x="72" y="47" fill="#91a6c5" font-size="12" letter-spacing="1.4">AHEAD-OF-TIME PYTHON COMPILER</text>
+    </g>
+
+    <text x="74" y="193" fill="#f3f7ff" font-size="55" font-weight="800" letter-spacing="-2">Python in.</text>
+    <text x="74" y="254" fill="url(#accent)" font-size="55" font-weight="800" letter-spacing="-2">Native C++ out.</text>
+    <text x="77" y="294" fill="#bdcbe1" font-size="18">Broad application-level features. Inspectable C++23.</text>
+    <text x="77" y="321" fill="#bdcbe1" font-size="18">A native executable with PyToCp-Piler's own C++ runtime.</text>
+
+    <g transform="translate(76 355)">
+      <rect width="118" height="34" rx="17" fill="#1a3346" stroke="#326c71"/>
+      <text x="59" y="22" text-anchor="middle" fill="#a5f2df" font-size="12" font-weight="700" letter-spacing="1">PYTHON INPUT</text>
+      <rect x="130" width="105" height="34" rx="17" fill="#26304f" stroke="#4b5f91"/>
+      <text x="182" y="22" text-anchor="middle" fill="#c3d0ff" font-size="12" font-weight="700" letter-spacing="1">C++23</text>
+      <rect x="247" width="142" height="34" rx="17" fill="#1d3b38" stroke="#347b68"/>
+      <text x="318" y="22" text-anchor="middle" fill="#a5f2df" font-size="12" font-weight="700" letter-spacing="1">NATIVE OUTPUT</text>
+    </g>
+
+    <g transform="translate(690 116)">
+      <rect x="0" y="0" width="176" height="188" rx="18" fill="url(#card)" stroke="#526583" stroke-opacity=".75"/>
+      <rect x="0" y="0" width="176" height="40" rx="18" fill="#223451"/>
+      <path d="M0 22v18h176V22" fill="#223451"/>
+      <circle cx="20" cy="20" r="4" fill="#ff7e86"/>
+      <circle cx="34" cy="20" r="4" fill="#ffd16e"/>
+      <circle cx="48" cy="20" r="4" fill="#69d8a8"/>
+      <text x="88" y="24" text-anchor="middle" fill="#d4e0f3" font-size="13" font-weight="700">example.py</text>
+      <text x="18" y="70" fill="#8fe4cf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">def total(xs):</text>
+      <text x="32" y="94" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">    out = 0</text>
+      <text x="32" y="118" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">    for x in xs:</text>
+      <text x="46" y="142" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">        out += x</text>
+      <text x="32" y="166" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">    return out</text>
+    </g>
+
+    <path d="M884 210h50" stroke="url(#accent)" stroke-width="3" stroke-linecap="round" filter="url(#glow)"/>
+    <path d="m927 201 10 9-10 9" fill="none" stroke="#8fe4cf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <g transform="translate(952 116)">
+      <rect x="0" y="0" width="176" height="188" rx="18" fill="url(#card)" stroke="#526583" stroke-opacity=".75"/>
+      <rect x="0" y="0" width="176" height="40" rx="18" fill="#223451"/>
+      <path d="M0 22v18h176V22" fill="#223451"/>
+      <circle cx="20" cy="20" r="4" fill="#ff7e86"/>
+      <circle cx="34" cy="20" r="4" fill="#ffd16e"/>
+      <circle cx="48" cy="20" r="4" fill="#69d8a8"/>
+      <text x="88" y="24" text-anchor="middle" fill="#d4e0f3" font-size="13" font-weight="700">generated.cpp</text>
+      <text x="18" y="75" fill="#c5d2ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">// C++23 output</text>
+      <text x="18" y="102" fill="#8fe4cf" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">pyrt::Val total(</text>
+      <text x="32" y="126" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">    pyrt::Val xs)</text>
+      <text x="18" y="153" fill="#e7edf7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">{ ... }</text>
+      <text x="18" y="174" fill="#91a6c5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">then build natively</text>
+    </g>
+  </g>
+</svg>

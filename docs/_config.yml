@@ -1,0 +1,5 @@
+title: PyToCp-Piler
+description: A Python-to-C++23 compiler for native applications, with a broad documented language profile.
+plugins:
+  - jekyll-github-metadata
+markdown: kramdown
