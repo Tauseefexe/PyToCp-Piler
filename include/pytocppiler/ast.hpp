@@ -7,13 +7,14 @@
 #include <vector>
 #include <string>
 #include <optional>
+#include <utility>
 
 namespace max {
 
 enum class ExprKind {
     IntLit, FloatLit, ComplexLit, StrLit, BytesLit, BoolLit, NoneLit, EllipsisLit, ListLit, TupleLit, SetLit, DictLit,
     Unary, Binary, BoolOp, Compare, Group, StreamRef, Name,
-    Call, Subscript, MethodCall, FString, Ternary, Walrus,
+    Call, Subscript, Slice, MethodCall, FString, Ternary, Walrus,
     ListComp, SetComp, DictComp, Lambda,
     Attribute,  // `obj.name` read in value position (not immediately called -
                 // see MethodCall for the `obj.name(...)` call form). `lhs` is
@@ -27,34 +28,26 @@ enum class ExprKind {
                 // method access) rather than as its own Expr kind.
     Starred,    // `*expr` or `**expr` used as one element of a list/set/
                 // tuple display or a dict display's `**expr` entry (e.g.
-                // `[*a, b]`, `(*a, *b)`, `{*a, *b}`, `{**a, **b}`) or as one
-                // item of a bare/`return` tuple (`return 1, *rest`). `lhs`
-                // is the wrapped expression; `op` is "*" or "**". Only
-                // meaningful directly inside ListLit/TupleLit/SetLit/
-                // DictLit's `elements`/`keys` - reaching general
-                // expression emission any other way (e.g. `x = *a`) is a
-                // hard compile error, exactly like real Python's
-                // "can't use starred expression here" SyntaxError.
+                // `[*a, b]`, `(*a, *b)`, `{*a, *b}`, `{**a, **b}`), as one
+                // item of a bare/`return` tuple (`return 1, *rest`), or as
+                // one item of a subscript's implicit tuple index (`obj[*ix]`).
+                // `lhs` is the wrapped expression; `op` is "*" or "**".
+                // Only meaningful directly inside a display/index tuple or
+                // in the explicitly supported comprehension-result shape;
+                // reaching general expression emission any other way (e.g.
+                // `x = *a`) is a hard compile error, exactly like real
+                // Python's "can't use starred expression here" SyntaxError.
     Yield       // `yield value` / bare `yield` / `yield from iterable`.
                 // `lhs` is the yielded value expression (null for a bare
                 // `yield`, which evaluates to `None`); `op` is `"from"` for
-                // `yield from`, empty otherwise. The ONLY supported shape
-                // is a bare expression-statement directly inside the
-                // (possibly nested-in-if/for/while/try) body of the
-                // function it marks as a generator - see codegen.cpp's
-                // `stmtsContainYieldStmt`/`emitFunctionBody`'s generator
-                // handling and DOCUMENTATION.md's generator-support
-                // section for the full writeup of this engine's
-                // eager-materialization generator model (every call to a
-                // generator function runs its whole body immediately,
-                // collecting every yielded value into a real list wrapped
-                // in the existing iterator-protocol machinery, rather than
-                // truly suspending/resuming - observably identical to a
-                // real generator for any FINITE, non-`.send()`-using
-                // consumption pattern, but hangs/OOMs on a genuinely
-                // infinite generator and can't support `.send()`/
-                // `.throw()`/`.close()`, exactly the same disclosed
-                // tradeoff already made for generator expressions).
+                // `yield from`, empty otherwise. Ordinary `yield` and
+                // supported `yield from` forms can appear in broader
+                // generator-body expressions: codegen lowers suspension
+                // into ordered statement preludes so it stays out of
+                // generated C++ expression lambdas. Generator functions use
+                // real C++20 coroutines; `.send(value)` resumes ordinary
+                // yield expressions, while `.throw()`/`.close()` and full
+                // PEP 380 send forwarding are unsupported.
 };
 
 struct Expr;
@@ -74,18 +67,27 @@ struct AssignTarget {
     bool isTuple = false;
     bool isStarred = false;           // this target is `*name` within its parent's items list -
                                        // captures every element not claimed by a sibling as a new list
-    std::string name;                 // when !isTuple && !isSubscript && !isAttribute
+    std::string name;                 // when !isTuple && !isSubscript && !isSlice && !isAttribute
     std::vector<AssignTarget> items;  // when isTuple
     // One element of a multi-target tuple-unpack assignment can itself be
-    // a subscript or attribute target, not just a bare name or nested
-    // tuple - e.g. real CPython stdlib code like `item, heap[0] = heap[0],
-    // item` (heapq.py) or `a.x, b.y = b.y, a.x`. These two are mutually
-    // exclusive with each other, with isTuple, and with a plain `name`.
+    // a subscript, slice, or attribute target, not just a bare name or
+    // nested tuple - e.g. `item, heap[0] = ...`, `a, heap[1:3] = ...`, or
+    // `a.x, b.y = ...`. These target forms are mutually exclusive with each
+    // other, with isTuple, and with a plain `name`.
     bool isSubscript = false;
     ExprPtr subscriptContainer;        // when isSubscript
-    ExprPtr subscriptIndex;            // when isSubscript (always a plain index - a slice target here is not supported, extremely rare in practice)
+    ExprPtr subscriptIndex;            // when isSubscript
+    // Lambda/await lowering places synthetic statements in per-expression
+    // slots so target receiver/index/bound expressions still run at the
+    // target's actual evaluation point (after the assignment RHS and once
+    // per loop/comprehension iteration where applicable).
+    std::vector<Stmt> subscriptContainerHoisted, subscriptIndexHoisted;
+    bool isSlice = false;
+    ExprPtr sliceContainer, sliceStart, sliceStop, sliceStep; // when isSlice
+    std::vector<Stmt> sliceContainerHoisted, sliceStartHoisted, sliceStopHoisted, sliceStepHoisted;
     bool isAttribute = false;
     ExprPtr attrObject;                // when isAttribute
+    std::vector<Stmt> attrObjectHoisted;
     std::string attrName;              // when isAttribute
 };
 
@@ -129,6 +131,8 @@ struct FStringPart {
     ExprPtr expr;             // when isExpr
     char conv = 0;            // 's', 'r', 'a', or 0 for none
     std::string formatSpec;   // raw text after ':' (may be empty)
+    ExprPtr formatExpr;       // parsed f-string expression for a possibly dynamic format spec
+    std::string expressionText; // original t-string interpolation expression, including surrounding whitespace
     bool isDebug = false;     // self-documenting `{expr=}` specifier (PEP 501/3.8+)
     std::string debugText;    // verbatim source text (incl. trailing '=') to print before the value
     int line = 0, col = 0;
@@ -148,6 +152,7 @@ struct CallArg {
 struct Param {
     std::string name;
     ExprPtr defaultValue; // null if required
+    std::string annotationSource; // token-preserving type-expression syntax; runtime annotation evaluation is a separately audited feature
     int line = 0;
     // True for every parameter listed before a bare `/` separator
     // (`def f(a, b, /, c):` - a and b are positional-only: passing them by
@@ -158,6 +163,20 @@ struct Param {
     // is keyword-only: passing it positionally at the call site is a
     // TypeError, exactly like CPython).
     bool kwOnly = false;
+};
+
+enum class TypeParamKind { TypeVar, TypeVarTuple, ParamSpec };
+
+// PEP 695 generic parameter syntax is retained rather than skipped. Bounds,
+// defaults, and alias expressions are currently preserved as canonical token
+// text; runtime TypeVar/ParamSpec creation and lazy evaluation are tracked as
+// incomplete semantics in the grammar audit until emitted metadata is added.
+struct TypeParam {
+    std::string name;
+    TypeParamKind kind = TypeParamKind::TypeVar;
+    std::string boundSource;
+    std::string defaultSource;
+    int line = 0;
 };
 
 struct Expr {
@@ -196,17 +215,28 @@ struct Expr {
     std::vector<ExprPtr> compareOperands;
 
     // Call: lhs = callee expression (usually a Name), args = call arguments
-    // Subscript: lhs = container, rhs = index (or Group holding a slice - slices
-    //            use sliceStart/sliceStop/sliceStep, any of which may be null)
+    // Subscript: lhs = container, rhs = index (or a tuple index containing
+    //            starred values and/or Slice nodes); a single slice uses the
+    //            node's sliceStart/sliceStop/sliceStep fields and isSlice.
+    // Slice: sliceStart/sliceStop/sliceStep hold one slice item used inside
+    //        an extended tuple index (any of the three may be null).
     // MethodCall: lhs = receiver, strVal = method name, args = call arguments
     std::vector<CallArg> args;
     bool hasStarArgs = false;   // call site f(*a) - spread not evaluated; parse-only flag
     bool hasStarKwargs = false; // call site f(**a) - spread not evaluated; parse-only flag
     ExprPtr sliceStart, sliceStop, sliceStep;
     bool isSlice = false;
+    // Set only on the synthetic Call node the parser creates for source
+    // `await expr`. Keeping an explicit marker distinguishes that syntax
+    // from a user-written call to the internal-looking name `__awaitVal`.
+    bool isAwaitExpression = false;
 
-    // FString
+    // FString / Python 3.14+ TemplateStr (t-string). Both share the same
+    // expression-part structure; `isTemplateString` changes the value
+    // produced by code generation from a rendered str to Template and keeps
+    // the interpolation values/source metadata intact.
     std::vector<FStringPart> fstringParts;
+    bool isTemplateString = false;
 
     // Ternary (`lhs if ternCond else rhs`): lhs = value-if-true,
     // rhs = value-if-false, ternCond = the condition.
@@ -225,12 +255,10 @@ struct Expr {
     // a direct `Starred("**", ...)` compElement with a null compDictValue
     // represents PEP 798's `{**mapping for mapping in mappings}` form.
     // A generator expression (`(x for x in it)`) parses to a ListComp with
-    // isGenExp set - it is always eagerly materialized as a real `list`
-    // (this engine has no lazy generators), which is observably identical
-    // to real Python for every consumption pattern this engine supports
-    // (iterating it once, passing it to `sum`/`list`/etc.) but differs if
-    // Python code inspects its type or relies on laziness/infinite
-    // sequences - a disclosed, deliberate narrowing.
+    // isGenExp set, but codegen lowers it to a true lazy, one-shot `generator`
+    // iterator. Its outermost iterable is evaluated and converted to an
+    // iterator immediately; later clauses, filters, and result expressions
+    // execute on demand. Async generator expressions remain unsupported.
     std::vector<CompClause> compClauses;
     ExprPtr compElement;
     ExprPtr compDictValue;
@@ -315,6 +343,23 @@ enum class StmtKind {
 // members referring to its own, still-being-defined type - exactly the
 // same self-referential shape `AssignTarget` above already uses.
 enum class PatternKind { Literal, Capture, Wildcard, Sequence, Mapping, Class, Or, As };
+struct Pattern;
+
+// `std::pair<std::string, Pattern>` is ill-formed for some standard-library/
+// compiler combinations while Pattern is incomplete. Keep the recursive
+// payload behind unique_ptr and define destruction after Pattern is complete.
+struct PatternKeyword {
+    std::string name;
+    std::unique_ptr<Pattern> pattern;
+
+    PatternKeyword(std::string name, Pattern pattern);
+    ~PatternKeyword();
+    PatternKeyword(PatternKeyword&&) noexcept;
+    PatternKeyword& operator=(PatternKeyword&&) noexcept;
+    PatternKeyword(PatternKeyword const&) = delete;
+    PatternKeyword& operator=(PatternKeyword const&) = delete;
+};
+
 struct Pattern {
     PatternKind kind = PatternKind::Wildcard;
     int line = 0;
@@ -371,7 +416,7 @@ struct Pattern {
     // every `case ClassName(...)`'s class statically.
     std::string className;
     std::vector<Pattern> classPositional;
-    std::vector<std::pair<std::string, Pattern>> classKeywords;
+    std::vector<PatternKeyword> classKeywords;
 
     // Or (`case 1 | 2 | "x":`): every alternative must bind exactly the
     // same set of names (checked at lowering time, a hard error
@@ -392,6 +437,7 @@ struct MatchCase {
     ExprPtr guard; // null if no "if" guard
     std::vector<Stmt> body;
     int line = 0;
+    int col = 1;
 };
 
 // One `EXPR [as TARGET]` item of a `with` statement's comma-separated list.
@@ -423,6 +469,7 @@ struct ExceptClause {
     std::string bindName; // empty if no "as name"
     std::vector<Stmt> body;
     int line = 0;
+    int col = 1;
     // True for `except* Type:` (PEP 654 exception groups, Python 3.11+).
     // See `lowerOneTry`'s (codegen.cpp) doc comment on except* handling
     // for the full, disclosed scope: the common case - a single plain
@@ -442,6 +489,7 @@ struct ExceptClause {
 struct Stmt {
     StmtKind kind;
     int line = 0;
+    int col = 1; // starting source column for context-sensitive semantic diagnostics
 
     // Print
     std::vector<ExprPtr> args;
@@ -454,15 +502,19 @@ struct Stmt {
     std::vector<AssignTarget> nestedTargets; // nested tuple-unpack (a, (b, c) = ...); empty unless used
     ExprPtr subscriptTargetContainer;     // set => this is `container[index] = value`
     ExprPtr subscriptTargetIndex;
+    std::vector<Stmt> subscriptTargetContainerHoisted, subscriptTargetIndexHoisted;
     // Slice assignment target: `container[start:stop:step] = value` or an
     // augmented slice target (`container[start:stop:step] += value`).
     // sliceTargetContainer set => use these instead of the item-subscript
     // target fields above.
     ExprPtr sliceTargetContainer;
     ExprPtr sliceTargetStart, sliceTargetStop, sliceTargetStep;
+    std::vector<Stmt> sliceTargetContainerHoisted, sliceTargetStartHoisted,
+                      sliceTargetStopHoisted, sliceTargetStepHoisted;
     // Attribute-assignment target: `object.name = value` (e.g. `self.x =
     // 5`). attrTargetObject set => use these instead of the above.
     ExprPtr attrTargetObject;
+    std::vector<Stmt> attrTargetObjectHoisted;
     std::string attrTargetName;
 
     // Chained assignment (`a = b = c = value`): extra targets beyond the
@@ -472,8 +524,10 @@ struct Stmt {
     struct ChainedTarget {
         std::string name;                                   // simple name target
         ExprPtr subscriptContainer, subscriptIndex;          // container[index] = value
+        std::vector<Stmt> subscriptContainerHoisted, subscriptIndexHoisted;
         ExprPtr sliceContainer, sliceStart, sliceStop, sliceStep; // container[a:b:c] = value
-        ExprPtr attrObject; std::string attrName;             // object.name = value
+        std::vector<Stmt> sliceContainerHoisted, sliceStartHoisted, sliceStopHoisted, sliceStepHoisted;
+        ExprPtr attrObject; std::vector<Stmt> attrObjectHoisted; std::string attrName; // object.name = value
         bool isSlice = false;
         bool isSubscript = false;
         bool isAttr = false;
@@ -485,12 +539,21 @@ struct Stmt {
         AssignTarget nestedUnpack;
     };
     std::vector<ChainedTarget> chainedTargets;
-    std::optional<std::string> typeHint;  // parsed, not enforced (matches CPython)
+    std::optional<std::string> typeHint;  // sentinel used by dataclass lowering for annotated assignments
+    std::string annotationSource;         // canonical token text for an annotated assignment target
+    std::string returnAnnotationSource;   // canonical token text for a function return annotation
+    std::string typeAliasExpressionSource; // canonical token text for the RHS of a PEP 695 type statement
+    std::vector<TypeParam> typeParams;    // PEP 695 parameters on a def/class/type alias
     std::string augOp;                    // AugAssign only
     ExprPtr value;
+    std::vector<Stmt> augRhsHoisted;       // yield/await/lambda prelude at the augmented RHS evaluation point
 
     // If / For / While / FunctionDef body + If/While condition
     ExprPtr cond;
+    // Yield-expression lowering can move condition subexpressions into a
+    // per-iteration prelude. Only While uses this slot; the emitter runs
+    // it at the top of every iteration before testing `cond`.
+    std::vector<Stmt> whileCondHoisted;
     std::vector<Stmt> thenBody; // If-then / loop body / function body
     std::vector<Stmt> elseBody;
     bool hasElse = false;
@@ -504,21 +567,11 @@ struct Stmt {
     std::vector<Param> params;
     std::optional<std::string> starArgsName;
     std::optional<std::string> starKwargsName;
-    // True for `async def` (PEP 492). Purely informational/documentary:
-    // this engine has no event loop or coroutine-suspension machinery, so
-    // an `async def` function is emitted and runs *exactly* like an
-    // ordinary one - calling it runs its body to completion immediately
-    // and returns the real result, not a lazy coroutine object. Combined
-    // with `await` being parsed as a pure no-op (see parsePower's doc
-    // comment), this reproduces CPython's exact *values* for the dominant
-    // real-world pattern of sequential `await` chains driven by a single
-    // `asyncio.run(...)`. Disclosed, deliberate narrowing: true concurrent
-    // interleaving across multiple tasks (e.g. two `asyncio.gather`-ed
-    // coroutines whose prints should interleave around `asyncio.sleep`
-    // suspension points) is NOT reproduced - each coroutine instead runs
-    // to completion in left-to-right argument-evaluation order, same
-    // final values, different side-effect timing/order. See
-    // DOCUMENTATION.md's async/await section.
+    // True for `async def` (PEP 492). Codegen emits it as a lazy C++20
+    // coroutine; when the body contains `yield`, it is an async generator
+    // with the runtime's awaited `__anext__`/`asend` protocol. See
+    // DOCUMENTATION.md sections 8.16-8.17 for supported behavior and
+    // documented runtime narrowings.
     bool isAsync = false;
     // True only for a synthetic `def` created by hoisting a `lambda`
     // expression out of its enclosing expression (see `hoistLambdasInExpr`
@@ -558,10 +611,12 @@ struct Stmt {
     // shared `cond` field above; assertMsg is null for the one-argument
     // form.
     ExprPtr assertMsg;
+    std::vector<Stmt> assertMsgHoisted; // emitted only on the failing assertion path
 
     // Del (`del a`, `del a[i]`, `del a, b, c`): one or more targets, each
     // either a bare Name or a Subscript (list/dict item deletion).
     std::vector<ExprPtr> delTargets;
+    std::vector<std::vector<Stmt>> delTargetHoisted; // per-target prelude, run immediately before that target is evaluated
 
     // Try (`try: ... except Type as name: ... else: ... finally: ...`):
     // thenBody is the try-body; elseBody/hasElse is the (optional)
@@ -586,11 +641,12 @@ struct Stmt {
     // the common `raise MyError("oops")` custom-exception idiom without
     // needing a real class hierarchy); any other expression is evaluated
     // normally and expected to produce a previously-caught exception
-    // value (from `except ... as e:`) being re-raised. A `raise X from Y`
-    // clause's `from Y` part is parsed and discarded (no `__cause__`
-    // introspection support) - a disclosed, deliberate narrowing with no
-    // effect on control flow or printed output.
+    // value (from `except ... as e:`) being re-raised. `raise X from Y`
+    // stores `Y` here; codegen records its yield suspension preludes
+    // separately so the exception is constructed first, then the explicit
+    // cause is evaluated in Python's order.
     ExprPtr raiseFromValue;
+    std::vector<Stmt> raiseFromHoisted; // emitted after the raised exception is constructed
 
     // ClassDef (`class Name:` / `class Name(Base1, Base2, ...):`): `name`
     // (reused from Assign above) is the class name; `baseClassNames` is
@@ -672,16 +728,20 @@ struct Stmt {
     // recognition of `@abstractmethod` alongside `@staticmethod`/
     // `@classmethod`/`@property`.
     std::vector<std::string> abstractMethodNames;
-    // Class-level attributes (`class Foo: X = 1`), in source order - name
-    // paired with its (not-yet-evaluated) initializer expression. Emitted
-    // by emitStmt's ClassRegister case as a small sequence of local
-    // `pyrt::Val` temporaries (each prior one visible by name to later
-    // initializers, matching CPython's top-to-bottom class-body execution,
-    // e.g. `class C: X = 1; Y = X + 1`), then stored into
-    // `pyrt::classRegistry()[name].classAttrs`. See `ClassInfo::classAttrs`
-    // in pyrt.hpp.
+    // Class-body name assignments, in source order - each name is paired
+    // with its (not-yet-evaluated) initializer expression. Ordinary class
+    // attributes are stored into `classAttrs`; a `true` entry in
+    // `classAttrIsGlobal` instead records `global name; name = value` and
+    // writes the evaluated value to module storage without creating a class
+    // attribute. Keeping both operations in one ordered sequence preserves
+    // class-body lookup/evaluation order between class locals and globals.
     std::vector<std::string> classAttrNames;
     std::vector<ExprPtr> classAttrValues;
+    std::vector<bool> classAttrIsGlobal;
+    // Names named by `global` anywhere directly in this class suite. Even a
+    // declaration without an assignment must reserve module storage so a
+    // class-body read reports the normal unbound-global error at runtime.
+    std::vector<std::string> classGlobalNames;
 
     // `__slots__ = (...)`/`[...]`/`"single_name"` declared directly in
     // this class's own body, IF its value is a statically-resolvable
@@ -765,6 +825,14 @@ struct Stmt {
     bool isProperty = false;
     bool isPropertySetter = false;
 };
+
+// Define these after Stmt (used by Expr's hoisted slots) is complete so
+// compilers need not instantiate recursive AST move/destructor traits early.
+inline PatternKeyword::PatternKeyword(std::string keywordName, Pattern keywordPattern)
+    : name(std::move(keywordName)), pattern(std::make_unique<Pattern>(std::move(keywordPattern))) {}
+inline PatternKeyword::~PatternKeyword() = default;
+inline PatternKeyword::PatternKeyword(PatternKeyword&&) noexcept = default;
+inline PatternKeyword& PatternKeyword::operator=(PatternKeyword&&) noexcept = default;
 
 struct Program {
     std::vector<Stmt> stmts;

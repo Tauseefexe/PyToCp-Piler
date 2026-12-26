@@ -6,10 +6,10 @@ namespace max {
 
 enum class TokenType {
     // literals
-    Int, Float, Imag, Str, FString, BytesStr, Name,
+    Int, Float, Imag, Str, FString, TString, BytesStr, Name,
     // keywords
     KwDef, KwIf, KwElif, KwElse, KwWhile, KwFor, KwIn,
-    KwReturn, KwTrue, KwFalse, KwAnd, KwOr, KwNot, KwIs,
+    KwReturn, KwTrue, KwFalse, KwNone, KwAnd, KwOr, KwNot, KwIs,
     KwPass, KwBreak, KwContinue, KwGlobal, KwNonlocal,
     KwAssert, KwDel, KwLambda,
     KwTry, KwExcept, KwFinally, KwRaise,
@@ -63,6 +63,7 @@ struct Token {
         case TokenType::Imag: return "imaginary number";
         case TokenType::Str: return "string";
         case TokenType::FString: return "f-string";
+        case TokenType::TString: return "t-string";
         case TokenType::BytesStr: return "bytes literal";
         case TokenType::Name: return "identifier";
         case TokenType::KwDef: return "'def'";
@@ -75,6 +76,7 @@ struct Token {
         case TokenType::KwReturn: return "'return'";
         case TokenType::KwTrue: return "'True'";
         case TokenType::KwFalse: return "'False'";
+        case TokenType::KwNone: return "'None'";
         case TokenType::KwAnd: return "'and'";
         case TokenType::KwOr: return "'or'";
         case TokenType::KwNot: return "'not'";

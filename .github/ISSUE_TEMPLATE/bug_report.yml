@@ -1,38 +1,59 @@
 name: Bug report
-description: Report a reproducible behavior or build problem
+description: Report a reproducible compiler or runtime mismatch.
 title: "[Bug]: "
+labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Please check the documented limits in DOCUMENTATION.md first and include a minimal reproducer where possible.
+      value: Include the smallest deterministic Python program that reproduces the problem. Remove secrets and private data from logs.
   - type: input
-    id: environment
+    id: version
     attributes:
-      label: Environment
-      description: OS, compiler version, and Python version (if relevant)
-      placeholder: e.g. Ubuntu, g++ 14, Python 3.13
+      label: PyToCp-Piler version
+      description: Include the output of `pytocppiler --version`.
+      placeholder: 0.13.0-preview.1
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and C++ compiler
+      placeholder: Ubuntu 24.04, GCC 14.2
+    validations:
+      required: true
+  - type: input
+    id: cpython
+    attributes:
+      label: CPython version used as the reference
+      placeholder: CPython 3.15.2
     validations:
       required: true
   - type: textarea
-    id: command
+    id: program
     attributes:
-      label: Command and minimal input
-      description: Include the command you ran and the smallest source file that reproduces the issue.
-      render: text
+      label: Minimal Python program
+      description: Paste a short, complete `.py` program.
+      render: python
     validations:
       required: true
   - type: textarea
-    id: expected
+    id: steps
     attributes:
-      label: Expected behavior (CPython if applicable)
-      render: text
+      label: Exact command and reproduction steps
+      placeholder: ./build/pytocppiler run example.py
     validations:
       required: true
   - type: textarea
-    id: actual
+    id: expected-actual
     attributes:
-      label: Actual behavior
-      description: Include stdout, stderr, and compiler diagnostics as relevant.
-      render: text
+      label: Expected and actual behavior
+      description: Include CPython output and PyToCp-Piler output or diagnostic.
     validations:
       required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant compiler/build output
+      render: text
+    validations:
+      required: false

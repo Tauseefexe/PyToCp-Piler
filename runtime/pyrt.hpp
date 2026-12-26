@@ -45,10 +45,28 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <exception>
 #include <chrono>
 #include <queue>
 #include <thread>
 #include <deque>
+#include <mutex>
+#include <atomic>
+#include <type_traits>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#define PYRT_UNDEFINE_NOMINMAX
+#endif
+#include <windows.h>
+#ifdef PYRT_UNDEFINE_NOMINMAX
+#undef NOMINMAX
+#undef PYRT_UNDEFINE_NOMINMAX
+#endif
+#else
+#include <dlfcn.h>
+#endif
 
 namespace pyrt {
 
@@ -73,6 +91,15 @@ struct ValDict;
 // `shared_ptr` to one of these, so the full type only needs to be
 // complete by the time that field is actually dereferenced, not here.
 struct NativeAwaitable;
+// Async-generator runtime state is defined beside the coroutine engine
+// below. Async-generator objects reuse the existing K::Object identity and
+// attribute model, with this optional pointer distinguishing the internal
+// async_generator representation from an ordinary user object.
+struct AsyncGeneratorState;
+inline Val asyncGenAnext(Val const& generator);
+inline Val asyncGenAsend(Val const& generator, Val const& sentValue);
+inline std::string asyncGeneratorName(Val const& generator);
+inline bool asyncGeneratorRunning(Val const& generator);
 // Calling convention matches every generated function/closure exactly
 // (plain-by-value vectors, not references) so a top-level C++ function
 // pointer (`fn_name`) or a nested closure's `std::function` variable can
@@ -303,10 +330,11 @@ inline std::unordered_map<std::string, ClassInfo>& classRegistry() {
 // never materializing a backing list), which is what makes a truly
 // infinite sequence like `itertools.count()` actually work (`for x in
 // itertools.count(): ...` with a `break` terminates; `list(itertools.
-// count())` hangs forever, exactly like real Python) - unlike this
-// engine's `yield`-based user generator functions (see `inGeneratorBody_`
-// in codegen.cpp), which still eagerly collect every value up front (a
-// separate, disclosed narrowing - NOT changed by this).
+// count())` hangs forever, exactly like real Python). User-defined
+// generator functions share this lazy iterator representation and expose
+// `.send(value)` for resuming ordinary yield expressions (see `GenTask`
+// and `makeGenIterator` below); async generators use a separate internal
+// object representation and awaitable `__anext__`/`asend` protocol.
 // K::Coroutine - the result of CALLING an `async def` function (or of
 // `asyncio`'s `Future()`/the sleep-awaitable/race-awaitable helper
 // objects' internal state) - see `NativeAwaitable`/`AsyncTask`'s own doc
@@ -316,7 +344,7 @@ inline std::unordered_map<std::string, ClassInfo>& classRegistry() {
 // before/after writeup, mirroring how K::Iterator's own doc comment
 // above describes the equivalent true-laziness upgrade generators
 // already got).
-enum class K { None, Bool, Int, Float, Complex, Str, Bytes, ByteArray, List, Tuple, Dict, Set, FrozenSet, Func, Exception, Type, Object, BigInt, Iterator, Coroutine };
+enum class K { None, Bool, Int, Float, Complex, Str, Bytes, ByteArray, List, Tuple, Dict, Set, FrozenSet, Func, Exception, Type, Object, BigInt, Iterator, Coroutine, Slice };
 
 // Forward declaration: `pyError` itself is defined further down (it
 // throws the PyException type defined in between), but BigInt's division/
@@ -350,21 +378,21 @@ inline ValList enumMembersOf(std::string const& className);
 // too large to fit in a 64-bit `int64_t` - every arithmetic result that
 // *does* fit back in `int64_t` is normalized straight back down to a
 // plain K::Int Val (see Val::bigint_ below). K::BigInt values are uncommon
-// in workloads whose integers stay small, but Python ints remain `Val`s
-// even in inferred code; native overloads currently cover float/bool only.
-// Python itself has no
-// user-visible distinction between a "small" and "big" int - both are
-// just `int` - so `typeName()`/`type()`/`isinstance(x, int)` all report
-// plain "int" for a K::BigInt Val too (see Val::typeName()).
+// in workloads whose integers stay small. The general Python-int path and
+// ordinary `_fast` overloads use `Val`; the compiler also emits restricted,
+// guarded `_i64` bodies with a generic fallback when a shape is proven safe.
+// Python itself has no user-visible distinction between a "small" and "big"
+// int - both are just `int` - so `typeName()`/`type()`/`isinstance(x, int)`
+// all report plain "int" for a K::BigInt Val too (see Val::typeName()).
 //
 // Python `int` is exact and unbounded, so `2**100` must produce its full
 // decimal value rather than wrap or fail. Integer operations normally enter
 // through `Val`: values fitting int64 stay in K::Int and use checked
 // machine-arithmetic fast cases; overflow promotes to K::BigInt, and a later
-// result that fits again demotes to K::Int. Codegen currently keeps Python
-// int locals/parameters in `Val`; its separate native overloads are limited
-// to proven float/bool cases, so there is no unboxed-int overflow exception
-// for ordinary Python integer expressions.
+// result that fits again demotes to K::Int. The guarded `_i64` code signals
+// overflow to the wrapper, which runs the generic Val body; the recognized
+// ctypes accumulation kernel checks its worst-case sum bound before native
+// calls. Thus general Python-integer behavior remains arbitrary-precision.
 struct BigInt {
     bool neg = false;
     std::vector<std::uint32_t> limbs; // base 2^32, little-endian, no leading zero limb
@@ -1079,6 +1107,23 @@ inline T& requireBound(bool bound, T& value, char const* name) {
     return value;
 }
 
+// Module globals are declared before main() so every generated function can
+// refer to them, but Python binds their names only when the corresponding
+// module statement executes. Guard reads with a separate module binding flag
+// to preserve catchable NameError behavior before assignment and after del.
+template <typename T>
+inline T& requireGlobalBound(bool bound, T& value, char const* name) {
+    if (!bound) pyError("NameError: name '" + std::string(name) + "' is not defined");
+    return value;
+}
+
+// Direct top-level `def` names are emitted as static free C++ functions,
+// not module value slots. Guard their reads/calls with the same module
+// binding state, without needing to materialize a function pointer value.
+inline void requireGlobalNameBound(bool bound, char const* name) {
+    if (!bound) pyError("NameError: name '" + std::string(name) + "' is not defined");
+}
+
 // Like pyError, but for internal runtime call sites that already know the
 // *exact* type name they want (no ": "-splitting heuristic needed/wanted) -
 // used by the operator-dunder-protocol machinery below to raise
@@ -1209,18 +1254,6 @@ inline bool excIsA(std::string const& actualType, std::string const& wantType) {
     return false;
 }
 
-// RAII guard that runs a `finally:` block's code exactly once when its
-// enclosing C++ scope ends - via a normal destructor call - no matter
-// *how* that scope ends: falling off the end, a `return`, a `break`/
-// `continue` unwinding out of the block, or an in-flight C++ exception
-// propagating through it. This is what gives generated `finally:` blocks
-// real Python-matching guaranteed-to-run semantics for free, without
-// duplicating the finally code at every possible exit point.
-struct FinallyGuard {
-    std::function<void()> fn;
-    ~FinallyGuard() { fn(); }
-};
-
 struct Val {
     K k = K::None;
     bool b = false;
@@ -1271,6 +1304,15 @@ struct Val {
     // exactly like K::Iterator unifies every "thing a `for` loop can
     // pull from" behind `iterFn` above.
     std::shared_ptr<NativeAwaitable> awaitable;
+    // Only present for the internal async-generator object representation
+    // (K::Object with className `<async_generator>`). Keeping the protocol
+    // state directly on the Val avoids a process-global object registry and
+    // lets a suspended generator be destroyed when its last Python-level
+    // reference goes away.
+    std::shared_ptr<AsyncGeneratorState> asyncGen;
+    // Sync generator iterators additionally install this optional bound
+    // send callback; ordinary builtin iterators leave it null.
+    std::shared_ptr<std::function<Val(Val)>> genSendFn;
 
     static Val none() { Val v; v.k = K::None; return v; }
     static Val boolean(bool x) { Val v; v.k = K::Bool; v.b = x; return v; }
@@ -1280,6 +1322,10 @@ struct Val {
     static Val str(std::string x) { Val v; v.k = K::Str; v.s = std::make_shared<std::string>(std::move(x)); return v; }
     static Val list_(ValList xs) { Val v; v.k = K::List; v.list = std::make_shared<ValList>(std::move(xs)); return v; }
     static Val tuple_(ValList xs) { Val v; v.k = K::Tuple; v.list = std::make_shared<ValList>(std::move(xs)); return v; }
+    // Python slice objects store their start/stop/step values without
+    // normalizing them; the shared ValList keeps those three values visible
+    // to user-defined __getitem__ methods and to .start/.stop/.step reads.
+    static Val slice_(ValList parts) { Val v; v.k = K::Slice; v.list = std::make_shared<ValList>(std::move(parts)); return v; }
     static Val set_(ValList xs);
     static Val frozenset_(ValList xs);
     // `bytes`/`bytearray` - an immutable/mutable raw byte sequence,
@@ -1446,6 +1492,7 @@ struct Val {
             }
             case K::Iterator: return s ? *s : "itertools_iterator";
             case K::Coroutine: return "coroutine";
+            case K::Slice: return "slice";
         }
         return "?";
     }
@@ -1505,9 +1552,9 @@ inline bool tryIntValI64(Val const& value, std::int64_t& out) {
     return false;
 }
 inline void assignRangeInt(Val& value, std::int64_t index) {
-    // Fast-range loops always assign Python ints. Reuse the existing boxed
-    // K::Int payload after the first iteration instead of constructing and
-    // assigning a fresh Val each time.
+    // Val-based fast-range loops assign Python ints. Reuse the existing
+    // boxed K::Int payload after the first iteration instead of constructing
+    // and assigning a fresh Val each time.
     if (value.k == K::Int) { value.i = index; return; }
     value = Val::integer(index);
 }
@@ -1818,6 +1865,7 @@ inline std::string toStr(Val const& v) {
     if (v.k == K::Object) {
         if (v.className() == "<ellipsis>") return "Ellipsis"; // see Val::ellipsis()'s doc comment
         if (v.className() == "<not-implemented>") return "NotImplemented"; // see Val::notImplemented()'s doc comment
+        if (v.className() == "Template" || v.className() == "Interpolation") return toRepr(v);
         if (ValFunc const* m = findMethod(v.className(), "__str__")) return toStr((*m)({v}, {}));
         if (ValFunc const* m = findMethod(v.className(), "__repr__")) return toStr((*m)({v}, {}));
         return "<" + v.className() + " object>";
@@ -1899,6 +1947,12 @@ inline std::string toStr(Val const& v) {
         // actually depends on parsing a coroutine's repr string is
         // vanishingly rare and not a goal this engine targets.
         case K::Coroutine: return "<coroutine object>";
+        case K::Slice: {
+            auto component = [&](std::size_t index) {
+                return v.list && index < v.list->size() ? toRepr((*v.list)[index]) : std::string("None");
+            };
+            return "slice(" + component(0) + ", " + component(1) + ", " + component(2) + ")";
+        }
     }
     return "";
 }
@@ -1932,6 +1986,16 @@ inline std::string toRepr(Val const& v) {
     if (v.k == K::Object) {
         if (v.className() == "<ellipsis>") return "Ellipsis"; // see Val::ellipsis()'s doc comment
         if (v.className() == "<not-implemented>") return "NotImplemented"; // see Val::notImplemented()'s doc comment
+        if (v.className() == "Interpolation") {
+            return "Interpolation(" + toRepr(getAttr(v, "value")) + ", " +
+                   toRepr(getAttr(v, "expression")) + ", " +
+                   toRepr(getAttr(v, "conversion")) + ", " +
+                   toRepr(getAttr(v, "format_spec")) + ")";
+        }
+        if (v.className() == "Template") {
+            return "Template(strings=" + toRepr(getAttr(v, "strings")) +
+                   ", interpolations=" + toRepr(getAttr(v, "interpolations")) + ")";
+        }
         if (ValFunc const* m = findMethod(v.className(), "__repr__")) return toStr((*m)({v}, {}));
         return "<" + v.className() + " object>";
     }
@@ -2143,6 +2207,11 @@ inline std::size_t valHash(Val const& v) {
             return h;
         }
         case K::Type: return std::hash<std::string>{}(*v.s);
+        case K::Slice: {
+            std::size_t h = 0x534c494345ULL;
+            if (v.list) for (auto const& part : *v.list) h = hashCombine(h, valHash(part));
+            return h;
+        }
         // A class instance hashes via its own/inherited `__hash__` method
         // if one is present (must return an int), falls back to identity
         // when it inherits the default object behavior, and is explicitly
@@ -2304,7 +2373,9 @@ inline std::string bytesSearchNeedle(Val const& value) {
     }
     pyError(std::format("TypeError: argument should be integer or bytes-like object, not '{}'", value.typeName()));
 }
-inline std::int64_t bytesSearchBound(Val const& value, std::int64_t length) {
+inline std::int64_t bytesSearchBound(Val const& value, std::int64_t length,
+                                     std::int64_t defaultValue) {
+    if (value.k == K::None) return defaultValue;
     std::optional<BigInt> index = tryIndexBigInt(value);
     if (!index) pyError("TypeError: slice indices must be integers or have an __index__ method");
     if (index->neg) *index = BigInt::add(*index, BigInt::fromI64(length));
@@ -2526,6 +2597,7 @@ inline bool valEq(Val const& a, Val const& b) {
         // here, since this engine never creates two distinct `type`
         // objects for the same name.
         case K::Type: return a.s && b.s && *a.s == *b.s;
+        case K::Slice: return a.list && b.list && listEq(*a.list, *b.list);
         case K::Dict: {
             if (a.dict->size() != b.dict->size()) return false;
             for (auto const& [k1, v1] : *a.dict) {
@@ -2664,6 +2736,27 @@ inline Val Val::object_(std::string className) {
     v.s = std::make_shared<std::string>(std::move(className));
     v.dict = std::make_shared<ValDict>();
     return v;
+}
+
+// Pure-C++ runtime values for Python 3.14+ t-string literals. These retain
+// the evaluated interpolation value, exact source expression, conversion
+// metadata, format-spec string, and the alternating Template strings. The
+// objects use the existing Val object/attribute machinery rather than any
+// embedded CPython API or interpreter state.
+inline Val makeInterpolation(Val value, std::string expression,
+                             std::string conversion, std::string formatSpec) {
+    Val interpolation = Val::object_("Interpolation");
+    interpolation.dict->set(Val::str("value"), std::move(value));
+    interpolation.dict->set(Val::str("expression"), Val::str(std::move(expression)));
+    interpolation.dict->set(Val::str("conversion"), conversion.empty() ? Val::none() : Val::str(std::move(conversion)));
+    interpolation.dict->set(Val::str("format_spec"), Val::str(std::move(formatSpec)));
+    return interpolation;
+}
+inline Val makeTemplate(ValList strings, ValList interpolations) {
+    Val templ = Val::object_("Template");
+    templ.dict->set(Val::str("strings"), Val::tuple_(std::move(strings)));
+    templ.dict->set(Val::str("interpolations"), Val::tuple_(std::move(interpolations)));
+    return templ;
 }
 inline Val Val::func_(ValFunc fn) {
     Val v; v.k = K::Func;
@@ -2947,6 +3040,10 @@ inline Val excToVal(PyException const& e) {
         std::vector<Val> args = e.args ? *e.args : (e.message.empty() ? std::vector<Val>{} : std::vector<Val>{Val::str(e.message)});
         v.dict->set(Val::str("args"), Val::tuple_(std::move(args)));
     }
+    if (excIsA(e.type, "StopIteration") && !v.dict->find(Val::str("value"))) {
+        std::vector<Val> stopArgs = excArgsOf(v);
+        v.dict->set(Val::str("value"), stopArgs.empty() ? Val::none() : stopArgs.front());
+    }
     if (e.causeSpecified) v.dict->set(Val::str("__cause__"), e.cause ? excToVal(*e.cause) : Val::none());
     else if (e.cause && !v.dict->find(Val::str("__cause__"))) v.dict->set(Val::str("__cause__"), excToVal(*e.cause));
     if (e.context && !v.dict->find(Val::str("__context__"))) v.dict->set(Val::str("__context__"), excToVal(*e.context));
@@ -3029,7 +3126,7 @@ inline bool Val::truthy() const {
         case K::List: case K::Tuple: return list && !list->empty();
         case K::Set: case K::FrozenSet: case K::Dict: return dict && !dict->empty();
         case K::Func: return true;
-        case K::Exception: case K::Type: case K::Iterator: case K::Coroutine: return true;
+        case K::Exception: case K::Type: case K::Iterator: case K::Coroutine: case K::Slice: return true;
         // Matches real Python's truthiness resolution order for a class
         // instance: try `__bool__` first, then `__len__` (empty => falsy),
         // then default to always-truthy if neither is defined.
@@ -3171,6 +3268,7 @@ inline bool isIdentical(Val const& a, Val const& b) {
         case K::Object: return a.dict.get() == b.dict.get();
         case K::Iterator: return a.iterFn.get() == b.iterFn.get();
         case K::Coroutine: return a.awaitable.get() == b.awaitable.get();
+        case K::Slice: return a.list.get() == b.list.get();
     }
     return false;
 }
@@ -3360,6 +3458,32 @@ inline Val opAdd(Val const& a, Val const& b) {
     if (a.k == K::Str && b.k == K::Str) return Val::str(*a.s + *b.s);
     if (a.k == K::List && b.k == K::List) { ValList out = *a.list; out.insert(out.end(), b.list->begin(), b.list->end()); return Val::list_(std::move(out)); }
     if (a.k == K::Tuple && b.k == K::Tuple) { ValList out = *a.list; out.insert(out.end(), b.list->begin(), b.list->end()); return Val::tuple_(std::move(out)); }
+    if (a.k == K::Object && a.className() == "Template") {
+        if (b.k != K::Object || b.className() != "Template") {
+            pyError("TypeError: can only concatenate string.templatelib.Template (not \"" + b.typeName() +
+                    "\") to string.templatelib.Template");
+        }
+        Val leftStrings = getAttr(a, "strings"), rightStrings = getAttr(b, "strings");
+        Val leftInterpolations = getAttr(a, "interpolations"), rightInterpolations = getAttr(b, "interpolations");
+        if (leftStrings.k != K::Tuple || rightStrings.k != K::Tuple ||
+            leftInterpolations.k != K::Tuple || rightInterpolations.k != K::Tuple ||
+            leftStrings.list->empty() || rightStrings.list->empty()) {
+            pyError("TypeError: invalid Template value layout");
+        }
+        ValList strings;
+        strings.insert(strings.end(), leftStrings.list->begin(), leftStrings.list->end() - 1);
+        Val const& leftTail = leftStrings.list->back();
+        Val const& rightHead = rightStrings.list->front();
+        if (leftTail.k != K::Str || rightHead.k != K::Str) pyError("TypeError: invalid Template string segment");
+        strings.push_back(Val::str(*leftTail.s + *rightHead.s));
+        strings.insert(strings.end(), rightStrings.list->begin() + 1, rightStrings.list->end());
+        ValList interpolations = *leftInterpolations.list;
+        interpolations.insert(interpolations.end(), rightInterpolations.list->begin(), rightInterpolations.list->end());
+        return makeTemplate(std::move(strings), std::move(interpolations));
+    }
+    if (b.k == K::Object && b.className() == "Template" && a.k == K::Str) {
+        pyError("TypeError: can only concatenate str (not \"string.templatelib.Template\") to str");
+    }
     // `bytes`/`bytearray` concatenation - the LEFT operand's kind wins
     // (`bytearray(b"a") + b"b"` is a `bytearray`; `b"a" + bytearray(b"b")`
     // is a `bytes`), matching real Python's own (slightly surprising)
@@ -4046,7 +4170,7 @@ inline Val setFromIterable(Val const& source, bool frozen = false) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") break; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) break; throw; }
         values->set(item, Val::none());
     }
     Val result; result.k = frozen ? K::FrozenSet : K::Set; result.dict = std::move(values);
@@ -4200,7 +4324,7 @@ inline bool containsVal(Val const& container, Val const& item) {
                 for (;;) {
                     Val current;
                     try { current = nextBuiltin(iterator); }
-                    catch (PyException const& e) { if (e.type == "StopIteration") return false; throw; }
+                    catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return false; throw; }
                     if (valEq(current, item)) return true;
                 }
             }
@@ -4221,10 +4345,16 @@ inline bool containsVal(Val const& container, Val const& item) {
         // faithful, non-materializing implementation here too, since
         // `K::Iterator` already is pull-based.
         case K::Iterator: {
-            while (std::optional<Val> nv = (*container.iterFn)()) {
+            for (;;) {
+                std::optional<Val> nv;
+                try { nv = (*container.iterFn)(); }
+                catch (PyException const& e) {
+                    if (excIsA(e.type, "StopIteration")) return false;
+                    throw;
+                }
+                if (!nv) return false;
                 if (valEq(*nv, item)) return true;
             }
-            return false;
         }
         default:
             pyError(std::format("TypeError: argument of type '{}' is not iterable", container.typeName()));
@@ -4234,9 +4364,14 @@ inline bool containsVal(Val const& container, Val const& item) {
 // =======================================================================
 // Subscripting: container[index], container[index] = value, container[a:b:c]
 // =======================================================================
+inline Val sliceVal(Val const& container, Val startV, Val stopV, Val stepV);
 inline Val getItem(Val const& container, Val const& index) {
     switch (container.k) {
         case K::List: case K::Tuple: {
+            if (index.k == K::Slice) {
+                if (!index.list || index.list->size() != 3) pyError("SystemError: malformed slice value");
+                return sliceVal(container, (*index.list)[0], (*index.list)[1], (*index.list)[2]);
+            }
             std::int64_t n = static_cast<std::int64_t>(container.list->size());
             std::int64_t idx = sequenceIndexAsI64(index, container.typeName(), true);
             if (idx < 0) idx += n;
@@ -4244,6 +4379,10 @@ inline Val getItem(Val const& container, Val const& index) {
             return (*container.list)[static_cast<std::size_t>(idx)];
         }
         case K::Str: {
+            if (index.k == K::Slice) {
+                if (!index.list || index.list->size() != 3) pyError("SystemError: malformed slice value");
+                return sliceVal(container, (*index.list)[0], (*index.list)[1], (*index.list)[2]);
+            }
             std::int64_t n = utf8CharCount(*container.s);
             std::int64_t idx = sequenceIndexAsI64(index, "string", false);
             if (idx < 0) idx += n;
@@ -4255,6 +4394,10 @@ inline Val getItem(Val const& container, Val const& index) {
         // `int` (the byte's value, 0-255), not a length-1 bytes object -
         // matching real Python exactly (`b"abc"[0]` is `97`, not `b"a"`).
         case K::Bytes: case K::ByteArray: {
+            if (index.k == K::Slice) {
+                if (!index.list || index.list->size() != 3) pyError("SystemError: malformed slice value");
+                return sliceVal(container, (*index.list)[0], (*index.list)[1], (*index.list)[2]);
+            }
             std::int64_t n = static_cast<std::int64_t>(container.s->size());
             std::int64_t idx = sequenceIndexAsI64(index, container.k == K::Bytes ? "byte" : "bytearray", true);
             if (idx < 0) idx += n;
@@ -4425,6 +4568,10 @@ inline ValList iterableToList(Val const& v); // fwd (defined in Builtins section
 // slice selects must exactly match len(value) - no resizing is allowed
 // there, matching CPython's own restriction.
 inline void setSliceVal(Val const& container, Val const& startV, Val const& stopV, Val const& stepV, Val const& value) {
+    if (container.k == K::Object) {
+        setItem(container, Val::slice_({startV, stopV, stepV}), value);
+        return;
+    }
     if (container.k != K::List) {
         pyError(std::format("TypeError: '{}' object does not support item assignment", container.typeName()));
     }
@@ -4454,6 +4601,10 @@ inline void setSliceVal(Val const& container, Val const& startV, Val const& stop
 // this (matches CPython: tuples/sets/strings are immutable or unordered
 // and raise TypeError; dict slicing isn't a meaningful operation at all).
 inline void delSliceVal(Val const& container, Val const& startV, Val const& stopV, Val const& stepV) {
+    if (container.k == K::Object) {
+        delItem(container, Val::slice_({startV, stopV, stepV}));
+        return;
+    }
     if (container.k != K::List) {
         pyError(std::format("TypeError: '{}' object does not support item deletion", container.typeName()));
     }
@@ -4932,6 +5083,31 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
         return nullptr;
     };
 
+    if (recv.k == K::Slice && name == "indices") {
+        Val method = getAttr(recv, name);
+        return callVal(method, args, kwargs);
+    }
+    if (recv.k == K::Iterator) {
+        if (name == "send" && recv.genSendFn) {
+            if (!kwargs.empty()) pyError("TypeError: generator.send() takes no keyword arguments");
+            if (args.size() != 1) pyError(std::format(
+                "TypeError: generator.send() takes exactly one argument ({} given)", args.size()));
+            return (*recv.genSendFn)(args[0]);
+        }
+        if (name == "__iter__" && args.empty() && kwargs.empty()) return recv;
+        if (name == "__next__" && args.empty() && kwargs.empty()) return nextBuiltin(recv);
+    }
+    if (recv.k == K::Object && recv.asyncGen) {
+        if (name == "__aiter__" && args.empty() && kwargs.empty()) return recv;
+        if (name == "__anext__" && args.empty() && kwargs.empty()) return asyncGenAnext(recv);
+        if (name == "asend") {
+            if (!kwargs.empty()) pyError("TypeError: async_generator.asend() takes no keyword arguments");
+            if (args.size() != 1) pyError(std::format(
+                "TypeError: async_generator.asend() takes exactly one argument ({} given)", args.size()));
+            return asyncGenAsend(recv, args[0]);
+        }
+    }
+
     // `ClassName.method(...)` - calling a method THROUGH THE CLASS
     // itself rather than through an instance (e.g. the `itertools.chain.
     // from_iterable(...)` idiom, or the classic `ClassName.
@@ -5120,7 +5296,7 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
             for (;;) {
                 Val item;
                 try { item = nextBuiltin(iterator); }
-                catch (PyException const& e) { if (e.type == "StopIteration") return Val::none(); throw; }
+                catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return Val::none(); throw; }
                 recv.list->push_back(std::move(item));
             }
         }
@@ -5198,7 +5374,7 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
                     for (;;) {
                         Val item;
                         try { item = nextBuiltin(iterator); }
-                        catch (PyException const& e) { if (e.type == "StopIteration") break; throw; }
+                        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) break; throw; }
                         recv.dict->set(item, Val::none());
                     }
                 }
@@ -5352,8 +5528,8 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
                 pyError(std::format("TypeError: {} expected at most 3 arguments, got {}", name, args.size()));
             std::string needle = bytesSearchNeedle(args[0]);
             std::int64_t length = static_cast<std::int64_t>(s.size());
-            std::int64_t start = args.size() > 1 ? bytesSearchBound(args[1], length) : 0;
-            std::int64_t end = args.size() > 2 ? bytesSearchBound(args[2], length) : length;
+            std::int64_t start = args.size() > 1 ? bytesSearchBound(args[1], length, 0) : 0;
+            std::int64_t end = args.size() > 2 ? bytesSearchBound(args[2], length, length) : length;
             if (name == "count") {
                 std::int64_t count = 0;
                 if (start <= end) {
@@ -5413,7 +5589,7 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
                     Val item;
                     try { item = nextBuiltin(iterator); }
                     catch (PyException const& e) {
-                        if (e.type == "StopIteration") { recv.s->append(additions); return Val::none(); }
+                        if (excIsA(e.type, "StopIteration")) { recv.s->append(additions); return Val::none(); }
                         throw;
                     }
                     std::int64_t b = byteValueAsI64(item);
@@ -5454,6 +5630,50 @@ inline Val methodCall(Val& recv, std::string const& name, std::vector<Val>& args
 // `m = obj.method; m(1, 2)` works exactly like calling `obj.method(1,
 // 2)` directly, not just the immediate-call call-site shape.
 inline Val getAttr(Val const& recv, std::string const& name) {
+    if (recv.k == K::Object && recv.asyncGen) {
+        if (name == "__class__") return typeOf(recv);
+        if (name == "__name__") return Val::str(asyncGeneratorName(recv));
+        if (name == "ag_running") return Val::boolean(asyncGeneratorRunning(recv));
+        if (name == "__aiter__" || name == "__anext__" || name == "asend") {
+            Val bound = recv;
+            return Val::func_([bound = std::move(bound), name](std::vector<Val> args,
+                    std::vector<std::pair<std::string, Val>> kwargs) mutable -> Val {
+                return methodCall(bound, name, args, kwargs);
+            });
+        }
+    }
+    if (recv.k == K::Slice) {
+        if (name == "__class__") return typeOf(recv);
+        if (name == "start" || name == "stop" || name == "step") {
+            std::size_t index = name == "start" ? 0 : name == "stop" ? 1 : 2;
+            return recv.list && index < recv.list->size() ? (*recv.list)[index] : Val::none();
+        }
+        if (name == "indices") {
+            Val bound = recv;
+            return Val::func_([bound = std::move(bound)](std::vector<Val> args,
+                    std::vector<std::pair<std::string, Val>> kwargs) -> Val {
+                if (!kwargs.empty()) pyError("TypeError: slice.indices() takes no keyword arguments");
+                if (args.size() != 1) pyError(std::format("TypeError: slice.indices() takes exactly one argument ({} given)", args.size()));
+                std::int64_t length = indexAsI64(args[0], "OverflowError: Python int too large to convert to C ssize_t");
+                if (length < 0) pyError("ValueError: length should not be negative");
+                Val none = Val::none();
+                Val const& start = bound.list ? (*bound.list)[0] : none;
+                Val const& stop = bound.list ? (*bound.list)[1] : none;
+                Val const& step = bound.list ? (*bound.list)[2] : none;
+                NormalizedSlice normalized = normalizeSlice(start, stop, step, length);
+                return Val::tuple_({Val::integer(normalized.start), Val::integer(normalized.stop), Val::integer(normalized.step)});
+            });
+        }
+        pyError(std::format("AttributeError: 'slice' object has no attribute '{}'", name));
+    }
+    if (recv.k == K::Iterator &&
+        (name == "__iter__" || name == "__next__" || (name == "send" && recv.genSendFn))) {
+        Val bound = recv;
+        return Val::func_([bound = std::move(bound), name](std::vector<Val> args,
+                std::vector<std::pair<std::string, Val>> kwargs) mutable -> Val {
+            return methodCall(bound, name, args, kwargs);
+        });
+    }
     // `.real`/`.imag` - every numeric builtin type has them in real Python
     // (`(3).real == 3`, `(3.5).imag == 0.0`), not just `complex` - added
     // here (rather than narrowly only for K::Complex) for that same
@@ -5563,13 +5783,21 @@ inline Val getAttr(Val const& recv, std::string const& name) {
             if (recv.dict) {
                 for (auto const& kv : *recv.dict) {
                     if (kv.first.k == K::Str && kv.first.s &&
-                        (*kv.first.s == "args" || *kv.first.s == "__cause__" || *kv.first.s == "__context__" || *kv.first.s == "__suppress_context__")) continue;
+                        (*kv.first.s == "args" || *kv.first.s == "__cause__" || *kv.first.s == "__context__" || *kv.first.s == "__suppress_context__" ||
+                         (*kv.first.s == "value" && excIsA(recv.excType(), "StopIteration")))) continue;
                     userAttrs.set(kv.first, kv.second);
                 }
             }
             return Val::dict_(std::move(userAttrs));
         }
         if (name == "args") return Val::tuple_(excArgsOf(recv));
+        if (name == "value" && excIsA(recv.excType(), "StopIteration")) {
+            if (recv.dict) {
+                if (auto f = recv.dict->find(Val::str("value"))) return (*recv.dict)[*f].second;
+            }
+            std::vector<Val> stopArgs = excArgsOf(recv);
+            return stopArgs.empty() ? Val::none() : stopArgs.front();
+        }
         if (name == "__cause__" || name == "__context__" || name == "__suppress_context__") {
             if (recv.dict) { if (auto f = recv.dict->find(Val::str(name))) return (*recv.dict)[*f].second; }
             return name == "__suppress_context__" ? Val::boolean(false) : Val::none();
@@ -5801,11 +6029,15 @@ inline void setAttr(Val const& recv, std::string const& name, Val value) {
             std::vector<Val> eraseKeys;
             for (auto const& kv : *recv.dict) {
                 bool const internal = kv.first.k == K::Str && kv.first.s &&
-                    (*kv.first.s == "args" || *kv.first.s == "__cause__" || *kv.first.s == "__context__" || *kv.first.s == "__suppress_context__");
+                    (*kv.first.s == "args" || *kv.first.s == "__cause__" || *kv.first.s == "__context__" || *kv.first.s == "__suppress_context__" ||
+                     (*kv.first.s == "value" && excIsA(cls, "StopIteration")));
                 if (!internal) eraseKeys.push_back(kv.first);
             }
             for (auto const& key : eraseKeys) recv.dict->erase(key);
-            if (value.dict) for (auto const& kv : *value.dict) recv.dict->set(kv.first, kv.second);
+            if (value.dict) for (auto const& kv : *value.dict) {
+                if (excIsA(cls, "StopIteration") && kv.first.k == K::Str && kv.first.s && *kv.first.s == "value") continue;
+                recv.dict->set(kv.first, kv.second);
+            }
             return;
         }
         if (name == "__cause__" || name == "__context__") {
@@ -5821,6 +6053,10 @@ inline void setAttr(Val const& recv, std::string const& name, Val value) {
         }
         if (name == "args") {
             if (recv.dict) recv.dict->set(Val::str("args"), std::move(value));
+            return;
+        }
+        if (name == "value" && excIsA(cls, "StopIteration")) {
+            if (recv.dict) recv.dict->set(Val::str("value"), std::move(value));
             return;
         }
         if (classHasProperty(cls, name)) {
@@ -6147,6 +6383,7 @@ inline Val idOf(Val const& v) {
         case K::Complex: p = static_cast<std::uintptr_t>(hashCombine(std::hash<double>{}(v.f), std::hash<double>{}(v.imag))); break;
         case K::Iterator: p = reinterpret_cast<std::uintptr_t>(v.iterFn.get()); break;
         case K::Coroutine: p = reinterpret_cast<std::uintptr_t>(v.awaitable.get()); break;
+        case K::Slice: p = reinterpret_cast<std::uintptr_t>(v.list.get()); break;
     }
     return Val::integer(static_cast<std::int64_t>(p));
 }
@@ -6277,7 +6514,7 @@ inline ValList iterableToList(Val const& v) {
         try {
             out.push_back(nextBuiltin(iterator));
         } catch (PyException const& e) {
-            if (e.type == "StopIteration") return out;
+            if (excIsA(e.type, "StopIteration")) return out;
             throw;
         }
     }
@@ -6312,7 +6549,7 @@ inline void dictInitFrom(ValDict& dst, Val const& src) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return; throw; }
         ValList pair = iterableToList(item);
         if (pair.size() != 2) {
             pyError(std::format("ValueError: dictionary update sequence element has length {}; 2 is required", pair.size()));
@@ -6744,24 +6981,31 @@ inline Val fsMtime(Val const& p) {
 // async-engine section (needs `NativeAwaitable`/`AsyncTask`/`EventLoop`
 // complete) - only the plain `Val -> Val` signature is needed up here.
 inline Val awaitSync(Val const& v);
+inline Val asyncGenAnext(Val const& generator);
+inline Val asyncGenAsend(Val const& generator, Val const& sentValue);
 
 // Async counterpart to iterBuiltin/nextBuiltin. `__aiter__` is resolved
 // once, and async-for/comprehension code pulls and awaits exactly one
 // `__anext__` result per body iteration instead of draining ahead.
 inline Val asyncIterBuiltin(Val const& v) {
+    if (v.k == K::Object && v.asyncGen) return v;
     if (v.k != K::Object) pyError(std::format("TypeError: '{}' object is not an async iterator", v.typeName()));
     ValFunc const* iterM = findMethod(v.className(), "__aiter__");
     if (!iterM) pyError(std::format("TypeError: '{}' object is not an async iterator", v.typeName()));
     Val iterObj = awaitSync((*iterM)({v}, {}));
-    if (iterObj.k != K::Object || !findMethod(iterObj.className(), "__anext__"))
+    if (iterObj.k != K::Object || (!iterObj.asyncGen && !findMethod(iterObj.className(), "__anext__")))
         pyError(std::format("TypeError: __aiter__() returned non-async-iterator of type '{}'", iterObj.typeName()));
     return iterObj;
 }
-inline Val asyncNextBuiltin(Val const& iterator) {
+inline Val asyncNextAwaitableBuiltin(Val const& iterator) {
+    if (iterator.k == K::Object && iterator.asyncGen) return asyncGenAnext(iterator);
     if (iterator.k != K::Object) pyError(std::format("TypeError: '{}' object is not an async iterator", iterator.typeName()));
     ValFunc const* nextM = findMethod(iterator.className(), "__anext__");
     if (!nextM) pyError(std::format("TypeError: '{}' object is not an async iterator", iterator.typeName()));
-    return awaitSync((*nextM)({iterator}, {}));
+    return (*nextM)({iterator}, {});
+}
+inline Val asyncNextBuiltin(Val const& iterator) {
+    return awaitSync(asyncNextAwaitableBuiltin(iterator));
 }
 inline ValList asyncIterableToList(Val const& v) {
     Val iterator = asyncIterBuiltin(v);
@@ -6805,7 +7049,7 @@ inline Val bytesConstruct(Val const& a, bool mutableResult) {
         for (;;) {
             Val item;
             try { item = nextBuiltin(iterator); }
-            catch (PyException const& e) { if (e.type == "StopIteration") break; throw; }
+            catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) break; throw; }
             // The bytes constructor consumes each item through Python's
             // index protocol, not by requiring an exact built-in int.
             // `byteValueAsI64` accepts `__index__` and raises the same
@@ -7465,11 +7709,13 @@ inline Val makeDictView(Val const& mapping, std::string const& kind) {
 // real CPython.
 //
 // `GenTask::promise_type::yield_value` takes the yielded `pyrt::Val` by
-// value (a `yield x` in the source) - `yield from other_iterable` is
-// handled entirely in codegen (see its comment there) by looping and
-// re-`co_yield`-ing each pulled element, which is what lets a `yield
-// from` chain preserve full laziness through multiple levels too (e.g.
-// a generator that does `yield from itertools.count()`).
+// value (a `yield x` in the source). `yield from other_iterable` is
+// lowered in codegen by pulling and re-`co_yield`-ing one element at a
+// time; when the delegate raises StopIteration, codegen also reads its
+// `.value` so the expression result can feed an assignment or the
+// enclosing generator's return payload. This preserves laziness through
+// multiple delegation levels too (e.g. `yield from itertools.count()`)
+// while propagating PEP 380 completion values.
 //
 // Exceptions raised inside a generator body propagate out of the
 // *consuming* `(*iterFn)()`/`next()` call (i.e. at the point the
@@ -7480,56 +7726,89 @@ inline Val makeDictView(Val const& mapping, std::string const& kind) {
 // call sees it precisely where CPython's own generator-resume semantics
 // would deliver it.
 //
-// Scope/disclosed narrowing vs. real CPython: `.send(value)`/`.throw()`/
-// `.close()` on a generator object are NOT implemented (a generator here
-// is only ever consumed via the plain iterator protocol - `for`/`next()`/
-// unpacking/comprehensions - never via those three explicit methods);
-// `GeneratorExit` is not injected into a never-fully-consumed generator
-// when it's destroyed (its destructor simply destroys the coroutine
-// frame, running any live stack-unwinding of local C++ objects, but
-// does NOT run the Python-level semantics of injecting `GeneratorExit`
-// at the suspended `yield` point) - in practice this only matters for
-// generators that rely on a `finally:` block to run cleanup code at
-// garbage-collection time after being abandoned mid-iteration, an
-// already-rare, explicitly non-deterministic-timing pattern in real
-// Python too.
+// Scope/disclosed narrowing vs. real CPython: `.send(value)` is supported
+// and its value is returned by an ordinary source-level `yield` expression;
+// `.throw()` and `.close()` are not implemented. The pull-based `yield from`
+// lowering does not forward a sent value into its delegate. `GeneratorExit`
+// is not injected into a never-fully-consumed generator when it is destroyed
+// (its destructor simply destroys the coroutine frame, running any live
+// stack-unwinding of local C++ objects, but does NOT run Python-level
+// `GeneratorExit` semantics at the suspended `yield` point) - in practice
+// this matters for generators relying on `finally:` to clean up when
+// garbage-collected after being abandoned mid-iteration.
+struct GenReturn {
+    bool hasValue = false;
+    Val value = Val::none();
+};
+
 struct GenTask {
     struct promise_type {
         Val currentValue;
+        Val sentValue = Val::none();
+        bool hasYielded = false;
+        GenReturn returnInfo;
         std::exception_ptr exception;
         GenTask get_return_object() { return GenTask{std::coroutine_handle<promise_type>::from_promise(*this)}; }
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend() noexcept { return {}; }
-        std::suspend_always yield_value(Val v) { currentValue = std::move(v); return {}; }
-        void return_void() noexcept {}
+        struct YieldAwaiter {
+            promise_type* promise;
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(std::coroutine_handle<promise_type>) const noexcept {}
+            Val await_resume() const { return promise->sentValue; }
+        };
+        YieldAwaiter yield_value(Val v) {
+            currentValue = std::move(v);
+            hasYielded = true;
+            return YieldAwaiter{this};
+        }
+        void return_value(GenReturn result) noexcept { returnInfo = std::move(result); }
         void unhandled_exception() { exception = std::current_exception(); }
     };
     std::coroutine_handle<promise_type> h;
+    bool started = false;
     explicit GenTask(std::coroutine_handle<promise_type> handle) : h(handle) {}
-    GenTask(GenTask&& o) noexcept : h(o.h) { o.h = nullptr; }
-    GenTask& operator=(GenTask&& o) noexcept { if (this != &o) { if (h) h.destroy(); h = o.h; o.h = nullptr; } return *this; }
+    GenTask(GenTask&& o) noexcept : h(o.h), started(o.started) { o.h = nullptr; }
+    GenTask& operator=(GenTask&& o) noexcept { if (this != &o) { if (h) h.destroy(); h = o.h; started = o.started; o.h = nullptr; } return *this; }
     GenTask(GenTask const&) = delete;
     GenTask& operator=(GenTask const&) = delete;
     ~GenTask() { if (h) h.destroy(); }
     // Resumes the coroutine until its next `co_yield` (or until it runs
     // to completion). Returns true iff a new value is now available via
     // `value()`; returns false (and never calls `value()`) once the
-    // generator body has fully finished (fell off the end, hit a bare
-    // `return`, or `co_return`ed). Re-throws any exception that escaped
-    // the generator body during this resumption, exactly at this call
-    // site - see this type's own doc comment above.
-    bool resumeNext() {
+    // generator body has fully finished. The value passed to `send()` is
+    // returned by the corresponding source-level `yield` expression;
+    // ordinary next()/for pulls resume with None. Re-throws any exception
+    // that escaped the generator body during this resumption.
+    bool resumeNext(Val sent = Val::none()) {
         if (!h || h.done()) return false;
+        if (!started && sent.k != K::None)
+            pyError("TypeError: can't send non-None value to a just-started generator");
+        started = true;
+        promise_type& p = h.promise();
+        p.sentValue = std::move(sent);
+        p.hasYielded = false;
         h.resume();
-        if (h.promise().exception) {
-            std::exception_ptr ex = h.promise().exception;
-            h.promise().exception = nullptr;
+        if (p.exception) {
+            std::exception_ptr ex = p.exception;
+            p.exception = nullptr;
             std::rethrow_exception(ex);
         }
-        return !h.done();
+        return p.hasYielded;
     }
     Val& value() { return h.promise().currentValue; }
 };
+
+// A generator's explicit `return value` is reported by Python's iterator
+// protocol as `StopIteration(value)`. CPython treats `return None` the same
+// as a bare return here, so only a non-None payload is placed in `.args`;
+// the StopIteration.value property then reads the first argument (or None).
+[[noreturn]] inline void raiseGeneratorReturn(GenReturn result) {
+    std::vector<Val> args;
+    if (result.hasValue && result.value.k != K::None) args.push_back(std::move(result.value));
+    throwExc(makeRaisedExc("StopIteration", std::move(args), nullptr));
+}
+
 // Builds a `K::Iterator` Val directly from the capturing coroutine-lambda
 // ITSELF (not an already-invoked `GenTask`) - `genLambda` is codegen's
 // `[=]`-capturing `[]() mutable -> pyrt::GenTask { ... }` closure, passed
@@ -7562,10 +7841,16 @@ template <class GenLambda>
 inline Val makeGenIterator(GenLambda&& genLambda) {
     auto owner = std::make_shared<std::decay_t<GenLambda>>(std::forward<GenLambda>(genLambda));
     auto task = std::make_shared<GenTask>((*owner)());
-    return Val::iterator_([owner, task]() -> std::optional<Val> {
+    Val generator = Val::iterator_([owner, task]() -> std::optional<Val> {
         if (task->resumeNext()) return task->value();
-        return std::nullopt;
-    });
+        raiseGeneratorReturn(task->h.promise().returnInfo);
+    }, "generator");
+    generator.genSendFn = std::make_shared<std::function<Val(Val)>>(
+        [owner, task](Val sent) -> Val {
+            if (task->resumeNext(std::move(sent))) return task->value();
+            raiseGeneratorReturn(task->h.promise().returnInfo);
+        });
+    return generator;
 }
 
 // =======================================================================
@@ -7692,6 +7977,26 @@ struct NativeAwaitable {
     }
 };
 
+struct AsyncGenTask;
+// Shared state for one lazy async-generator object. The C++ coroutine frame
+// only keeps a weak reference back to this state, avoiding a state -> frame
+// -> state ownership cycle. A scheduled resume locks that weak reference and
+// captures it until the resume callback finishes; the active __anext__/asend
+// driver also owns the state while it is awaiting the next yielded value.
+struct AsyncGeneratorState {
+    std::shared_ptr<void> ownerKeepAlive; // heap-resident coroutine-lambda closure
+    std::shared_ptr<AsyncGenTask> coro;
+    std::shared_ptr<NativeAwaitable> currentNext;
+    Val sentValue = Val::none();
+    std::string functionName;
+    bool started = false;
+    bool running = false;
+    bool closed = false;
+
+    void yield(Val value);
+    void finish(std::exception_ptr exception);
+};
+
 // The real C++20 coroutine type every `async def` function body compiles
 // into (see `Codegen::emitFunctionBody`'s async-handling block, which
 // mirrors its generator-handling block just above it) - structurally
@@ -7745,6 +8050,72 @@ struct AsyncTask {
     AsyncTask& operator=(AsyncTask const&) = delete;
     ~AsyncTask() { if (h) h.destroy(); }
 };
+
+// A lazy C++20 coroutine frame for an async generator. Unlike AsyncTask,
+// each `co_yield` hands one value to the currently-awaited __anext__/asend
+// request and leaves this frame suspended for the next request; normal
+// completion signals StopAsyncIteration through the same one-shot request.
+struct AsyncGenTask {
+    struct promise_type {
+        std::weak_ptr<AsyncGeneratorState> generator;
+        std::exception_ptr exception;
+        AsyncGenTask get_return_object() {
+            return AsyncGenTask{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        struct FinalAwaiter {
+            bool await_ready() noexcept { return false; }
+            void await_suspend(std::coroutine_handle<promise_type> h) noexcept {
+                promise_type& p = h.promise();
+                std::shared_ptr<AsyncGeneratorState> state = p.generator.lock();
+                p.generator.reset();
+                if (state) state->finish(p.exception);
+            }
+            void await_resume() noexcept {}
+        };
+        FinalAwaiter final_suspend() noexcept { return {}; }
+        struct YieldAwaiter {
+            std::weak_ptr<AsyncGeneratorState> generator;
+            Val value;
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(std::coroutine_handle<promise_type>) const {
+                if (auto state = generator.lock()) state->yield(value);
+                else pyError("RuntimeError: async generator state was released while running");
+            }
+            Val await_resume() const {
+                if (auto state = generator.lock()) return state->sentValue;
+                return Val::none();
+            }
+        };
+        YieldAwaiter yield_value(Val value) { return YieldAwaiter{generator, std::move(value)}; }
+        void return_void() noexcept {}
+        void unhandled_exception() { exception = std::current_exception(); }
+    };
+    std::coroutine_handle<promise_type> h;
+    explicit AsyncGenTask(std::coroutine_handle<promise_type> handle) : h(handle) {}
+    AsyncGenTask(AsyncGenTask&& other) noexcept : h(other.h) { other.h = nullptr; }
+    AsyncGenTask& operator=(AsyncGenTask&& other) noexcept {
+        if (this != &other) { if (h) h.destroy(); h = other.h; other.h = nullptr; }
+        return *this;
+    }
+    AsyncGenTask(AsyncGenTask const&) = delete;
+    AsyncGenTask& operator=(AsyncGenTask const&) = delete;
+    ~AsyncGenTask() { if (h) h.destroy(); }
+};
+
+template <class AsyncGenLambda>
+inline Val makeAsyncGenerator(AsyncGenLambda&& generatorLambda, std::string functionName = "<async_generator>") {
+    auto owner = std::make_shared<std::decay_t<AsyncGenLambda>>(std::forward<AsyncGenLambda>(generatorLambda));
+    auto task = std::make_shared<AsyncGenTask>((*owner)());
+    auto state = std::make_shared<AsyncGeneratorState>();
+    state->ownerKeepAlive = owner;
+    state->coro = task;
+    state->functionName = std::move(functionName);
+    task->h.promise().generator = state;
+    Val generator = Val::object_("<async_generator>");
+    generator.asyncGen = std::move(state);
+    return generator;
+}
 
 // The global (single, process-wide - matching the single-threaded
 // cooperative model this engine targets) scheduler: a FIFO "ready to run
@@ -7809,33 +8180,20 @@ struct EventLoop {
 };
 inline EventLoop& eventLoop() { static EventLoop loop; return loop; }
 
-// Reconstructs the `NativeAwaitable` state OWNED BY `h` ITSELF (not the
-// thing `h` is awaiting) by reinterpreting the type-erased handle as the
-// concrete `AsyncTask::promise_type` it always actually is - safe
-// because the event loop and every `AsyncAwaiter` branch below only ever
-// schedule resumption of handles that originated from `makeCoroutine`
-// (i.e. always a real `AsyncTask`; `GenTask`'s own handles never reach
-// the event loop at all - generators stay synchronously pull-driven via
-// `resumeNext()`, see `GenTask`'s doc comment above). Used by
-// `scheduleResume` purely to keep that handle's own backing coroutine
-// (and, transitively, its captured closure) alive for exactly as long as
-// its scheduled resumption is still pending.
-inline std::shared_ptr<NativeAwaitable> selfStateOf(std::coroutine_handle<> h) {
-    if (!h) return nullptr;
-    auto typed = std::coroutine_handle<AsyncTask::promise_type>::from_address(h.address());
-    return typed.promise().state;
-}
-// The ONE place a coroutine handle is ever handed to the event loop for
-// later resumption - deliberately capturing `selfStateOf(h)` (not just
-// `h` itself) alongside it, so the handle's own coroutine frame cannot be
-// destroyed out from under a still-pending scheduled resume even if
-// every Python-level reference to its `Task`/coroutine object has
-// already been dropped (see this file's "disclosed narrowings" list
-// above for the real-asyncio behavior this deliberately diverges from -
-// real asyncio instead allows that to happen as a documented footgun).
-inline void scheduleResume(std::coroutine_handle<> h) {
+// The ONE place a coroutine handle is handed to the event loop for later
+// resumption. Keep the coroutine's owning Python-level state alive across
+// the scheduled callback. The templated handle preserves its promise type:
+// ordinary AsyncTask frames own a NativeAwaitable strongly, while
+// AsyncGenTask frames hold a weak async-generator state that is locked here.
+template <class Promise>
+inline void scheduleResume(std::coroutine_handle<Promise> h) {
     if (!h) return;
-    std::shared_ptr<NativeAwaitable> keepAlive = selfStateOf(h);
+    std::shared_ptr<void> keepAlive;
+    if constexpr (requires(Promise& p) { p.generator.lock(); }) {
+        keepAlive = h.promise().generator.lock();
+    } else if constexpr (requires(Promise& p) { p.state; }) {
+        keepAlive = h.promise().state;
+    }
     eventLoop().scheduleReady([h, keepAlive]() { if (h && !h.done()) h.resume(); });
 }
 // Begins running `state`'s backing coroutine exactly once, the first
@@ -7848,6 +8206,45 @@ inline void startIfNeeded(std::shared_ptr<NativeAwaitable> const& state) {
         state->started = true;
         scheduleResume(state->coro->h);
     }
+}
+
+inline std::exception_ptr makeStopAsyncIterationException() {
+    try { pyRaise("StopAsyncIteration"); }
+    catch (...) { return std::current_exception(); }
+}
+inline std::exception_ptr normalizeAsyncGeneratorException(std::exception_ptr exception) {
+    if (!exception) return exception;
+    try {
+        std::rethrow_exception(exception);
+    } catch (PyException const& e) {
+        if (excIsA(e.type, "StopAsyncIteration")) {
+            return std::make_exception_ptr(PyException{
+                "RuntimeError", "async generator raised StopAsyncIteration",
+                "RuntimeError: async generator raised StopAsyncIteration",
+                nullptr, nullptr, false, 0});
+        }
+    } catch (...) {}
+    return exception;
+}
+inline void AsyncGeneratorState::yield(Val value) {
+    running = false;
+    std::shared_ptr<NativeAwaitable> request = std::move(currentNext);
+    if (!request) pyError("RuntimeError: async generator yielded without a pending __anext__ request");
+    request->resolve(std::move(value));
+}
+inline void AsyncGeneratorState::finish(std::exception_ptr exception) {
+    running = false;
+    closed = true;
+    std::shared_ptr<NativeAwaitable> request = std::move(currentNext);
+    if (!request) return;
+    if (exception) request->resolveException(normalizeAsyncGeneratorException(std::move(exception)));
+    else request->resolveException(makeStopAsyncIterationException());
+}
+inline std::string asyncGeneratorName(Val const& generator) {
+    return generator.asyncGen ? generator.asyncGen->functionName : std::string("<async_generator>");
+}
+inline bool asyncGeneratorRunning(Val const& generator) {
+    return generator.asyncGen && generator.asyncGen->running;
 }
 
 // Heap-allocates the async-lambda CLOSURE (not just the `AsyncTask`) for
@@ -7927,7 +8324,8 @@ struct AsyncAwaiter {
         }
         return true;
     }
-    void await_suspend(std::coroutine_handle<> outer) {
+    template <class Promise>
+    void await_suspend(std::coroutine_handle<Promise> outer) {
         switch (kind) {
             case Kind::Pending: {
                 startIfNeeded(state);
@@ -8031,6 +8429,85 @@ inline AsyncAwaiter awaitAsync(Val const& v) {
     a.kind = AsyncAwaiter::Kind::Immediate;
     a.immediateValue = v;
     return a;
+}
+
+struct AsyncGenNextAwaiter {
+    std::shared_ptr<AsyncGeneratorState> generator;
+    Val sentValue = Val::none();
+    std::string operation = "anext()";
+    std::shared_ptr<NativeAwaitable> request;
+
+    bool await_ready() const noexcept { return generator->closed; }
+    template <class Promise>
+    void await_suspend(std::coroutine_handle<Promise> outer) {
+        request = std::make_shared<NativeAwaitable>();
+        request->addWaiter([outer]() { scheduleResume(outer); });
+        if (generator->running) {
+            request->resolveException(std::make_exception_ptr(PyException{
+                "RuntimeError", operation + ": asynchronous generator is already running",
+                "RuntimeError: " + operation + ": asynchronous generator is already running",
+                nullptr, nullptr, false, 0}));
+            return;
+        }
+        if (!generator->started && sentValue.k != K::None) {
+            request->resolveException(std::make_exception_ptr(PyException{
+                "TypeError", "can't send non-None value to a just-started async generator",
+                "TypeError: can't send non-None value to a just-started async generator",
+                nullptr, nullptr, false, 0}));
+            return;
+        }
+        if (!generator->coro || !generator->coro->h) {
+            request->resolveException(std::make_exception_ptr(PyException{
+                "RuntimeError", "async generator has no coroutine frame",
+                "RuntimeError: async generator has no coroutine frame",
+                nullptr, nullptr, false, 0}));
+            return;
+        }
+        generator->currentNext = request;
+        generator->sentValue = std::move(sentValue);
+        generator->started = true;
+        generator->running = true;
+        scheduleResume(generator->coro->h);
+    }
+    Val await_resume() {
+        if (!request) pyRaise("StopAsyncIteration");
+        if (request->exception) {
+            std::exception_ptr exception = request->exception;
+            std::rethrow_exception(exception);
+        }
+        return request->value;
+    }
+};
+
+inline Val asyncGenNextAwaitable(std::shared_ptr<AsyncGeneratorState> generator,
+                                 Val sentValue, std::string operation) {
+    auto nextImpl = [generator = std::move(generator), sentValue = std::move(sentValue),
+                     operation = std::move(operation)]() mutable -> AsyncTask {
+        co_return co_await AsyncGenNextAwaiter{generator, sentValue, operation, nullptr};
+    };
+    return makeCoroutine(std::move(nextImpl));
+}
+inline Val asyncGenAnext(Val const& generator) {
+    if (generator.k != K::Object || !generator.asyncGen)
+        pyError(std::format("TypeError: '{}' object is not an async generator", generator.typeName()));
+    return asyncGenNextAwaitable(generator.asyncGen, Val::none(), "anext()");
+}
+inline Val asyncGenAsend(Val const& generator, Val const& sentValue) {
+    if (generator.k != K::Object || !generator.asyncGen)
+        pyError(std::format("TypeError: '{}' object is not an async generator", generator.typeName()));
+    return asyncGenNextAwaitable(generator.asyncGen, sentValue, "asend()");
+}
+inline Val asyncAnextBuiltin(Val const& iterator, std::optional<Val> defaultValue = std::nullopt) {
+    auto anextImpl = [iterator, defaultValue = std::move(defaultValue)]() mutable -> AsyncTask {
+        try {
+            co_return co_await awaitAsync(asyncNextAwaitableBuiltin(iterator));
+        } catch (PyException const& exception) {
+            if (defaultValue && excIsA(exception.type, "StopAsyncIteration"))
+                co_return *defaultValue;
+            throw;
+        }
+    };
+    return makeCoroutine(std::move(anextImpl));
 }
 
 // `asyncio.run(coro)`'s real backing: starts the root coroutine and
@@ -8209,7 +8686,7 @@ inline Val nextBuiltin(Val const& v, Val const& defaultVal) {
     try {
         return nextBuiltin(v);
     } catch (PyException const& e) {
-        if (e.type == "StopIteration") return defaultVal;
+        if (excIsA(e.type, "StopIteration")) return defaultVal;
         throw;
     }
 }
@@ -8227,7 +8704,7 @@ inline ValList unpackExact(Val const& src, std::size_t n) {
     while (out.size() < n) {
         try { out.push_back(nextBuiltin(iterator)); }
         catch (PyException const& e) {
-            if (e.type == "StopIteration")
+            if (excIsA(e.type, "StopIteration"))
                 pyError(std::format("ValueError: not enough values to unpack (expected {}, got {})", n, out.size()));
             throw;
         }
@@ -8235,7 +8712,7 @@ inline ValList unpackExact(Val const& src, std::size_t n) {
     try {
         (void)nextBuiltin(iterator);
     } catch (PyException const& e) {
-        if (e.type == "StopIteration") return out;
+        if (excIsA(e.type, "StopIteration")) return out;
         throw;
     }
     pyError(std::format("ValueError: too many values to unpack (expected {})", n));
@@ -8270,7 +8747,7 @@ inline Val sumIterable(Val const& iterable, Val start = Val::integer(0)) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return acc; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return acc; throw; }
         acc = opAdd(acc, item);
     }
 }
@@ -8279,13 +8756,13 @@ inline Val minIterable(Val const& iterable) {
     Val best;
     try { best = nextBuiltin(iterator); }
     catch (PyException const& e) {
-        if (e.type == "StopIteration") pyError("ValueError: min() arg is an empty sequence");
+        if (excIsA(e.type, "StopIteration")) pyError("ValueError: min() arg is an empty sequence");
         throw;
     }
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return best; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return best; throw; }
         if (opLt(item, best)) best = std::move(item);
     }
 }
@@ -8294,13 +8771,13 @@ inline Val maxIterable(Val const& iterable) {
     Val best;
     try { best = nextBuiltin(iterator); }
     catch (PyException const& e) {
-        if (e.type == "StopIteration") pyError("ValueError: max() arg is an empty sequence");
+        if (excIsA(e.type, "StopIteration")) pyError("ValueError: max() arg is an empty sequence");
         throw;
     }
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return best; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return best; throw; }
         if (opGt(item, best)) best = std::move(item);
     }
 }
@@ -8372,7 +8849,7 @@ inline Val minIterableKey(Val const& iterable, Val const& keyFn) {
     Val best;
     try { best = nextBuiltin(iterator); }
     catch (PyException const& e) {
-        if (e.type == "StopIteration") pyError("ValueError: min() arg is an empty sequence");
+        if (excIsA(e.type, "StopIteration")) pyError("ValueError: min() arg is an empty sequence");
         throw;
     }
     bool useKey = keyFn.k != K::None;
@@ -8380,7 +8857,7 @@ inline Val minIterableKey(Val const& iterable, Val const& keyFn) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return best; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return best; throw; }
         Val itemKey = useKey ? callVal(keyFn, {item}, {}) : item;
         if (opLt(itemKey, bestKey)) { bestKey = std::move(itemKey); best = std::move(item); }
     }
@@ -8390,7 +8867,7 @@ inline Val maxIterableKey(Val const& iterable, Val const& keyFn) {
     Val best;
     try { best = nextBuiltin(iterator); }
     catch (PyException const& e) {
-        if (e.type == "StopIteration") pyError("ValueError: max() arg is an empty sequence");
+        if (excIsA(e.type, "StopIteration")) pyError("ValueError: max() arg is an empty sequence");
         throw;
     }
     bool useKey = keyFn.k != K::None;
@@ -8398,7 +8875,7 @@ inline Val maxIterableKey(Val const& iterable, Val const& keyFn) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return best; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return best; throw; }
         Val itemKey = useKey ? callVal(keyFn, {item}, {}) : item;
         if (opGt(itemKey, bestKey)) { bestKey = std::move(itemKey); best = std::move(item); }
     }
@@ -8448,7 +8925,7 @@ inline bool anyVal(Val const& iterable) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return false; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return false; throw; }
         if (item.truthy()) return true;
     }
 }
@@ -8457,7 +8934,7 @@ inline bool allVal(Val const& iterable) {
     for (;;) {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return true; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return true; throw; }
         if (!item.truthy()) return false;
     }
 }
@@ -8478,7 +8955,7 @@ inline Val mapVal(Val const& fn, std::vector<Val> const& sources) {
         args.reserve(iterators.size());
         for (Val const& iterator : iterators) {
             try { args.push_back(nextBuiltin(iterator)); }
-            catch (PyException const& e) { if (e.type == "StopIteration") return std::nullopt; throw; }
+            catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return std::nullopt; throw; }
         }
         return callVal(fn, std::move(args), {});
     }, "map");
@@ -8490,7 +8967,7 @@ inline Val filterVal(Val const& fn, Val const& source) {
         for (;;) {
             Val item;
             try { item = nextBuiltin(iterator); }
-            catch (PyException const& e) { if (e.type == "StopIteration") return std::nullopt; throw; }
+            catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return std::nullopt; throw; }
             bool keep = fnIsNone ? item.truthy() : callVal(fn, {item}, {}).truthy();
             if (keep) return item;
         }
@@ -8501,7 +8978,7 @@ inline Val enumerateVal(Val const& source, Val start = Val::integer(0)) {
     return Val::iterator_([iterator = std::move(iterator), index = std::move(start)]() mutable -> std::optional<Val> {
         Val item;
         try { item = nextBuiltin(iterator); }
-        catch (PyException const& e) { if (e.type == "StopIteration") return std::nullopt; throw; }
+        catch (PyException const& e) { if (excIsA(e.type, "StopIteration")) return std::nullopt; throw; }
         Val current = index;
         index = opAdd(index, Val::integer(1));
         return Val::tuple_({std::move(current), std::move(item)});
@@ -8518,7 +8995,7 @@ inline Val zipVal(std::vector<Val> const& sources, bool strict = false) {
         for (std::size_t i = 0; i < iterators.size(); ++i) {
             try { row.push_back(nextBuiltin(iterators[i])); }
             catch (PyException const& e) {
-                if (e.type != "StopIteration") throw;
+                if (!excIsA(e.type, "StopIteration")) throw;
                 if (!strict) return std::nullopt;
                 if (i == 0) {
                     for (std::size_t j = 1; j < iterators.size(); ++j) {
@@ -8526,7 +9003,7 @@ inline Val zipVal(std::vector<Val> const& sources, bool strict = false) {
                             (void)nextBuiltin(iterators[j]);
                             pyError(std::format("ValueError: zip() argument {} is longer than argument 1", j + 1));
                         } catch (PyException const& longer) {
-                            if (longer.type == "StopIteration") continue;
+                            if (excIsA(longer.type, "StopIteration")) continue;
                             throw;
                         }
                     }
@@ -9207,5 +9684,219 @@ inline std::string applyFormatSpec(Val const& v, std::string const& spec) {
     }
     return body;
 }
+
+// =======================================================================
+// Native FFI support used by the compiler's statically typed ctypes path.
+// This is deliberately a small ABI bridge, not an embedded CPython
+// `_ctypes` implementation. Generated call sites resolve a function once
+// into a typed C++ function pointer; ordinary Python integers remain Val
+// objects and are narrowed only at an explicit `ctypes.c_int` boundary. A
+// guarded `_i64` specialization may pass proven int64 values directly.
+// =======================================================================
+namespace ffi {
+
+struct LoadedLibrary {
+#if defined(_WIN32)
+    HMODULE handle = nullptr;
+    ~LoadedLibrary() { if (handle) FreeLibrary(handle); }
+#else
+    void* handle = nullptr;
+    ~LoadedLibrary() { if (handle) dlclose(handle); }
+#endif
+};
+
+inline std::mutex& libraryCacheMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::unordered_map<std::string, std::shared_ptr<LoadedLibrary>>& libraryCache() {
+    static std::unordered_map<std::string, std::shared_ptr<LoadedLibrary>> cache;
+    return cache;
+}
+
+struct SignatureDeclarations {
+    std::atomic<bool> argtypes{false};
+    std::atomic<bool> restype{false};
+};
+
+inline std::mutex& signatureDeclarationsMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::unordered_map<std::string, std::shared_ptr<SignatureDeclarations>>& signatureDeclarations() {
+    static std::unordered_map<std::string, std::shared_ptr<SignatureDeclarations>> declarations;
+    return declarations;
+}
+
+inline std::string signatureDeclarationKey(std::string const& libraryBinding, std::string const& symbol) {
+    return libraryBinding + '\x1f' + symbol;
+}
+
+inline std::shared_ptr<SignatureDeclarations> signatureDeclarationState(
+        std::string const& libraryBinding, std::string const& symbol) {
+    std::string key = signatureDeclarationKey(libraryBinding, symbol);
+    std::lock_guard lock(signatureDeclarationsMutex());
+    auto& declarations = signatureDeclarations();
+    if (auto it = declarations.find(key); it != declarations.end()) return it->second;
+    auto state = std::make_shared<SignatureDeclarations>();
+    declarations.emplace(std::move(key), state);
+    return state;
+}
+
+inline void markArgtypesDeclared(std::string const& libraryBinding, std::string const& symbol) {
+    signatureDeclarationState(libraryBinding, symbol)->argtypes.store(true, std::memory_order_release);
+}
+
+inline void markRestypeDeclared(std::string const& libraryBinding, std::string const& symbol) {
+    signatureDeclarationState(libraryBinding, symbol)->restype.store(true, std::memory_order_release);
+}
+
+inline bool signatureReady(SignatureDeclarations const& state, bool requireRestype) noexcept {
+    return state.argtypes.load(std::memory_order_acquire) &&
+           (!requireRestype || state.restype.load(std::memory_order_acquire));
+}
+
+inline std::shared_ptr<LoadedLibrary> loadLibraryHandle(std::string const& path) {
+    std::lock_guard lock(libraryCacheMutex());
+    auto& cache = libraryCache();
+    if (auto it = cache.find(path); it != cache.end()) return it->second;
+
+    auto library = std::make_shared<LoadedLibrary>();
+#if defined(_WIN32)
+    library->handle = LoadLibraryA(path.c_str());
+    if (!library->handle) {
+        DWORD code = GetLastError();
+        pyError(std::format("OSError: could not load native library '{}': Windows error {}", path, code));
+    }
+#else
+    dlerror();
+    library->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!library->handle) {
+        char const* error = dlerror();
+        pyError(std::format("OSError: could not load native library '{}': {}", path,
+                            error ? error : "unknown dynamic-loader error"));
+    }
+#endif
+    cache.emplace(path, library);
+    return library;
+}
+
+inline void loadLibrary(std::string const& path) {
+    (void)loadLibraryHandle(path);
+}
+
+#if defined(_WIN32) && defined(_M_IX86)
+#define PYRT_FFI_CDECL __cdecl
+#elif defined(__GNUC__) && defined(__i386__)
+#define PYRT_FFI_CDECL __attribute__((cdecl))
+#else
+#define PYRT_FFI_CDECL
+#endif
+
+template<class Return, class... Args>
+using Cdecl = Return (PYRT_FFI_CDECL *)(Args...);
+
+template<class FunctionPointer>
+FunctionPointer resolve(std::string const& libraryPath, std::string const& symbol) {
+    static_assert(std::is_pointer_v<FunctionPointer>, "FFI target must be a function pointer type");
+    auto library = loadLibraryHandle(libraryPath);
+#if defined(_WIN32)
+    FARPROC raw = GetProcAddress(library->handle, symbol.c_str());
+    if (!raw) {
+        DWORD code = GetLastError();
+        pyError(std::format("OSError: native library '{}' has no symbol '{}': Windows error {}",
+                            libraryPath, symbol, code));
+    }
+    return reinterpret_cast<FunctionPointer>(raw);
+#else
+    dlerror();
+    void* raw = dlsym(library->handle, symbol.c_str());
+    if (char const* error = dlerror()) {
+        pyError(std::format("OSError: native library '{}' has no symbol '{}': {}",
+                            libraryPath, symbol, error));
+    }
+    if (!raw) {
+        pyError(std::format("OSError: native library '{}' has no symbol '{}'", libraryPath, symbol));
+    }
+    return reinterpret_cast<FunctionPointer>(raw);
+#endif
+}
+
+inline std::int32_t toCInt(Val const& value) {
+    std::uint32_t bits = 0;
+    if (value.k == K::Int) {
+        bits = static_cast<std::uint32_t>(value.i);
+    } else if (value.k == K::Bool) {
+        bits = value.b ? 1u : 0u;
+    } else if (value.k == K::BigInt) {
+        bits = value.big->limbs.empty() ? 0u : value.big->limbs.front();
+        if (value.big->neg) bits = static_cast<std::uint32_t>(0u - bits);
+    } else {
+        pyError(std::format("TypeError: {} cannot be interpreted as an integer for ctypes.c_int", value.typeName()));
+    }
+    return std::bit_cast<std::int32_t>(bits);
+}
+
+inline std::int32_t toCIntI64(std::int64_t value) {
+    // Match the explicit ctypes.c_int boundary for an int64-specialized
+    // Python integer: retain the low 32 bits, then reinterpret them as the
+    // platform's exact-width signed C int representation.
+    return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+}
+
+inline double toCDouble(Val const& value) {
+    if (value.k != K::Int && value.k != K::BigInt && value.k != K::Bool && value.k != K::Float) {
+        pyError(std::format("TypeError: must be a real number, not {}", value.typeName()));
+    }
+    return value.asDouble();
+}
+
+inline bool toCBool(Val const& value) {
+    return value.truthy();
+}
+
+// ctypes.c_char_p accepts a bytes object (or None for a null pointer).
+// The caller keeps the Val alive through the native call, so the returned
+// pointer remains valid for the duration of that call. The native function
+// must not retain the pointer beyond the call unless it copies the bytes.
+inline char const* toCCharP(Val const& value) {
+    if (value.k == K::None) return nullptr;
+    if (value.k != K::Bytes) {
+        pyError(std::format("TypeError: '{}' object cannot be interpreted as ctypes.c_char_p", value.typeName()));
+    }
+    return value.s ? value.s->c_str() : "";
+}
+
+template<class Converter>
+auto checkedArgument(std::size_t oneBasedIndex, Converter&& converter) -> decltype(converter()) {
+    try {
+        return converter();
+    } catch (PyException const& error) {
+        pyError(std::format("ArgumentError: argument {}: {}", oneBasedIndex, error.full));
+    }
+}
+
+// When ctypes receives more positional values than there are entries in
+// argtypes, CPython applies its default scalar converters to the remaining
+// values. The initial typed path validates those values here. They are not
+// forwarded to the fixed-arity C++ thunk; variadic native functions remain
+// unsupported until the general libffi path is available.
+inline void validateDefaultArgument(Val const& value) {
+    if (value.k == K::Int || value.k == K::BigInt || value.k == K::Bool) {
+        (void)toCInt(value);
+    } else if (value.k == K::Float) {
+        (void)toCDouble(value);
+    } else if (value.k == K::Bytes || value.k == K::None) {
+        (void)toCCharP(value);
+    } else {
+        pyError(std::format("TypeError: Don't know how to convert parameter of type '{}'", value.typeName()));
+    }
+}
+
+} // namespace ffi
+
+#undef PYRT_FFI_CDECL
 
 } // namespace pyrt

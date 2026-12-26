@@ -41,12 +41,21 @@ async def async_comprehension_probe():
     return flattened
 
 
-async def async_generator_syntax_probe():
-    # This is deliberately not called: the transpiler currently materializes
-    # generator expressions as lists, so it validates/translates the 3.15
-    # grammar here without claiming CPython's async-generator runtime model.
-    return (*chunk async for chunk in AsyncChunks([[10, 11]]))
-
-
 import asyncio
 print(asyncio.run(async_comprehension_probe()))
+
+
+async def async_genexp_outer_iterable_probe():
+    events = []
+
+    async def fetch_values():
+        events.append("fetch")
+        return [10, 11]
+
+    # Awaiting the outermost iterable happens immediately in this async
+    # function; the resulting generator expression itself is synchronous.
+    generator = (value for value in await fetch_values())
+    return type(generator).__name__, list(generator), events
+
+
+print(asyncio.run(async_genexp_outer_iterable_probe()))

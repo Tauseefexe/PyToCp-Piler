@@ -7,7 +7,10 @@
 
 namespace max {
 
-// Converts CRLF (`\r\n`) and lone CR (`\r`) line endings to plain LF
+// File readers first pass the raw bytes through decodePythonSource() in
+// source_encoding.hpp. That applies the PEP 263 cookie/BOM decode step for
+// the compiler's explicit codec profile; unsupported codecs fail explicitly.
+// This function then converts CRLF (`\r\n`) and lone CR (`\r`) line endings to plain LF
 // (`\n`), matching CPython's own "universal newlines" text-mode file
 // reading EXACTLY (CPython normalizes every line ending - including ones
 // embedded inside multi-line/triple-quoted string literals - the instant
@@ -18,11 +21,12 @@ namespace max {
 // (e.g. pyrt.hpp's own verbatim copy into generated output) - so this
 // normalization is applied explicitly, once, at every point actual
 // *Python* source text is about to be lexed, rather than baked silently
-// into file I/O. Every caller that constructs a `Lexer` (the main entry
-// file in main.cpp, an imported module file in codegen.cpp's
-// `lowerOneModuleFile`, and the `DiagnosticEngine` constructed alongside
-// each - so error messages display the same normalized line text) must
-// route the raw bytes it just read through this function first.
+// into file I/O. Every file-backed caller that constructs a `Lexer` (the
+// main entry/inspect paths in main.cpp and imported module files in
+// codegen.cpp's `lowerOneModuleFile`) first calls `decodePythonSource()`
+// on the bytes, then routes its decoded text through this function; the
+// `DiagnosticEngine` is constructed from that same decoded/normalized text
+// so error messages display the text the lexer actually consumed.
 //
 // Before this normalization existed, a file saved with CRLF endings hit
 // a real, previously-undetected bug: `Lexer::handleLineStart`'s
@@ -69,7 +73,7 @@ private:
 
     void handleLineStart(std::vector<Token>& out); // indentation at start of logical line
     void lexNumber(std::vector<Token>& out);
-    void lexString(std::vector<Token>& out, bool isF, bool isRaw = false, bool isBytes = false);
+    void lexString(std::vector<Token>& out, bool isF, bool isRaw = false, bool isBytes = false, bool isT = false);
     void lexNameOrKeyword(std::vector<Token>& out);
 
     std::string src_;

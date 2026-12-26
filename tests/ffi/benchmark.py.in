@@ -1,0 +1,16 @@
+import ctypes as ct
+
+lib = ct.CDLL("@DLL_PATH@")
+lib.ffi_add_i32.argtypes = [ct.c_int, ct.c_int]
+lib.ffi_add_i32.restype = ct.c_int
+
+
+def ffi_accumulate(iterations):
+    checksum = 0
+    for i in range(iterations):
+        checksum += lib.ffi_add_i32(i, 1)
+    return checksum
+
+
+iterations = @ITERATIONS@
+print(ffi_accumulate(iterations))

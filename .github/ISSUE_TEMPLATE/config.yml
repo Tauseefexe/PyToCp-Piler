@@ -1,1 +1,5 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
+contact_links:
+  - name: Compatibility boundaries
+    url: https://github.com/Tauseefexe/PyToCp-Piler/blob/main/DOCUMENTATION.md
+    about: Check the implemented feature profile and known limitations before reporting unsupported syntax.

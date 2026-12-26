@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% seo %}
+  <style>
+    :root { color-scheme: dark; --bg:#0a1324; --panel:#111e34; --ink:#edf3ff; --muted:#a9bad3; --line:#2a3a56; --mint:#82e5c8; --max:900px; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif; }
+    header, main, footer { width:min(var(--max),calc(100% - 36px)); margin-inline:auto; }
+    header { padding:22px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:20px; align-items:center; }
+    header a { color:var(--ink); text-decoration:none; font-weight:750; }
+    nav { display:flex; flex-wrap:wrap; gap:16px; font-size:.92rem; }
+    nav a { color:var(--muted); }
+    main { padding:34px 0 60px; }
+    h1,h2,h3 { line-height:1.2; }
+    h1 { font-size:clamp(2rem,5vw,3rem); }
+    a { color:var(--mint); }
+    code,pre { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    code { color:#d4e1ff; }
+    pre { overflow:auto; padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--panel); }
+    table { width:100%; border-collapse:collapse; display:block; overflow-x:auto; }
+    th,td { padding:8px 10px; border:1px solid var(--line); text-align:left; }
+    blockquote { margin-left:0; padding-left:16px; border-left:3px solid var(--mint); color:var(--muted); }
+    footer { padding:20px 0 34px; border-top:1px solid var(--line); color:var(--muted); font-size:.9rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="{{ site.baseurl }}/">PyToCp-Piler</a>
+    <nav aria-label="Primary">
+      <a href="{{ site.baseurl }}/">Home</a>
+      <a href="{{ site.baseurl }}/articles/">Articles</a>
+      <a href="{{ site.github.repository_url }}/blob/main/DOCUMENTATION.md">Feature reference</a>
+      <a href="{{ site.github.repository_url }}/issues">Feedback</a>
+    </nav>
+  </header>
+  <main>{{ content }}</main>
+  <footer>Preview v0.13.0-preview.1 · documented feature profile · not full CPython compatibility</footer>
+</body>
+</html>

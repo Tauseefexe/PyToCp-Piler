@@ -1,4 +1,5 @@
 #include "pytocppiler/lexer.hpp"
+#include "pytocppiler/unicode_identifier_data.hpp"
 #include <unordered_map>
 #include <cctype>
 #include <format>
@@ -13,7 +14,7 @@ const std::unordered_map<std::string, TokenType> kKeywords = {
     {"def", TokenType::KwDef}, {"if", TokenType::KwIf}, {"elif", TokenType::KwElif},
     {"else", TokenType::KwElse}, {"while", TokenType::KwWhile}, {"for", TokenType::KwFor},
     {"in", TokenType::KwIn}, {"return", TokenType::KwReturn},
-    {"True", TokenType::KwTrue}, {"False", TokenType::KwFalse},
+    {"True", TokenType::KwTrue}, {"False", TokenType::KwFalse}, {"None", TokenType::KwNone},
     {"and", TokenType::KwAnd}, {"or", TokenType::KwOr}, {"not", TokenType::KwNot},
     {"is", TokenType::KwIs},
     {"pass", TokenType::KwPass}, {"break", TokenType::KwBreak}, {"continue", TokenType::KwContinue},
@@ -35,7 +36,15 @@ char Lexer::peek(int offset) const {
 
 char Lexer::advance() {
     char c = src_[pos_++];
-    if (c == '\n') { line_++; col_ = 1; } else { col_++; }
+    if (c == '\n') {
+        line_++;
+        col_ = 1;
+    } else if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+        // Source columns count Unicode code points, not UTF-8 bytes. This
+        // keeps diagnostics after a non-ASCII identifier aligned with the
+        // source displayed by DiagnosticEngine.
+        col_++;
+    }
     return c;
 }
 
@@ -210,7 +219,7 @@ void Lexer::lexNumber(std::vector<Token>& out) {
     out.push_back(std::move(t));
 }
 
-void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isBytes) {
+void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isBytes, bool isT) {
     int sl = line_, sc = col_;
     char quote = advance(); // ' or "
     // Triple-quoted strings ('''...''' or """...""") span multiple lines
@@ -225,7 +234,7 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
         return peek() == quote && peek(1) == quote && peek(2) == quote;
     };
     while (!atEnd() && !isTerminator()) {
-        // PEP 701 (Python 3.12+): inside an f-string's `{expr}`
+        // PEP 701 (Python 3.12+): inside an f-string or t-string `{expr}`
         // replacement field, a nested string literal is free to use the
         // *same* quote character as the f-string itself (`f"{d["k"]}"`)
         // or be a bare literal of any kind (`f"hello {"nested"} {name}"`)
@@ -242,7 +251,7 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
         // brace/expression splitting logic) re-scans it from there, so
         // this only needs to prevent the *outer* lexer loop here from
         // mistaking an inner quote for its own terminator.
-        if (isF && peek() == '{' && peek(1) == '{') {
+        if ((isF || isT) && peek() == '{' && peek(1) == '{') {
             // Doubled `{{` - a literal brace, not a replacement field;
             // consume both characters here so the second one is never
             // mistaken for the start of an expression on the next loop
@@ -252,12 +261,51 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
             value += advance();
             continue;
         }
-        if (isF && peek() == '{') {
+        if ((isF || isT) && peek() == '{') {
             value += advance(); // '{'
             int depth = 1;
             while (!atEnd() && depth > 0) {
                 char d = peek();
+                if (d == '#') {
+                    // PEP 701 permits comments in multiline replacement
+                    // fields. Braces and quotes in the comment are ordinary
+                    // comment text, not field delimiters or nested strings.
+                    while (!atEnd() && peek() != '\n') value += advance();
+                    continue;
+                }
                 if (d == '\'' || d == '"') {
+                    // In a single-quoted f/t-string, a matching quote seen
+                    // inside a replacement field can either open a PEP 701
+                    // nested string literal or be the outer string's closing
+                    // delimiter when the field is malformed (for example,
+                    // t"{"). Treat it as nested only when a matching nested
+                    // delimiter exists before the physical newline; otherwise
+                    // leave it to the outer loop so the parser can diagnose
+                    // the unmatched replacement field rather than reporting
+                    // a misleading unterminated string.
+                    if (!triple && d == quote) {
+                        bool const nestedTriple = peek(1) == d && peek(2) == d;
+                        std::size_t probe = pos_ + (nestedTriple ? 3 : 1);
+                        bool foundNestedEnd = false;
+                        while (probe < src_.size() && (nestedTriple || src_[probe] != '\n')) {
+                            if (src_[probe] == '\\') {
+                                probe += (probe + 1 < src_.size()) ? 2 : 1;
+                                continue;
+                            }
+                            if (nestedTriple) {
+                                if (src_[probe] == d && probe + 2 < src_.size() &&
+                                    src_[probe + 1] == d && src_[probe + 2] == d) {
+                                    foundNestedEnd = true;
+                                    break;
+                                }
+                            } else if (src_[probe] == d) {
+                                foundNestedEnd = true;
+                                break;
+                            }
+                            ++probe;
+                        }
+                        if (!foundNestedEnd) break;
+                    }
                     char nq = advance();
                     value += nq;
                     bool nTriple = false;
@@ -292,8 +340,8 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
             if (!atEnd() && (peek() == quote || peek() == '\\')) value += advance();
         } else if (c == '\\') {
             char esc = atEnd() ? '\0' : advance();
-            if (isF) {
-                // f-strings: defer escape decoding to the parser, which has
+            if (isF || isT) {
+                // f-strings/t-strings: defer escape decoding to the parser, which has
                 // to re-scan the raw text anyway to find {expr} segments.
                 value += '\\';
                 value += esc;
@@ -329,7 +377,7 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
                 }
             }
         } else if (c == '\n' && !triple) {
-            diags_.error(sl, sc, "unterminated string literal");
+            diags_.error(sl, sc, isT ? "unterminated t-string literal" : "unterminated string literal");
             break;
         } else {
             value += c;
@@ -337,24 +385,45 @@ void Lexer::lexString(std::vector<Token>& out, bool isF, bool isRaw, bool isByte
     }
     if (triple) {
         if (isTerminator()) { advance(); advance(); advance(); }
-        else diags_.error(sl, sc, "unterminated triple-quoted string literal");
+        else diags_.error(sl, sc, isT ? "unterminated triple-quoted t-string literal" : "unterminated triple-quoted string literal");
     } else {
         if (!atEnd() && peek() == quote) advance();
-        else diags_.error(sl, sc, "unterminated string literal");
+        else diags_.error(sl, sc, isT ? "unterminated t-string literal" : "unterminated string literal");
     }
-    Token t = make(isBytes ? TokenType::BytesStr : (isF ? TokenType::FString : TokenType::Str), value, sl, sc);
-    t.strValue = value; // FString: RAW text (escapes undecoded, {expr} intact); Str/BytesStr: fully decoded
+    TokenType stringType = isBytes ? TokenType::BytesStr : isT ? TokenType::TString : isF ? TokenType::FString : TokenType::Str;
+    Token t = make(stringType, value, sl, sc);
+    t.strValue = value; // FString/TString: RAW text (escapes undecoded, {expr} intact); Str/BytesStr: decoded
     t.isRawString = isRaw;
     out.push_back(std::move(t));
 }
 
 void Lexer::lexNameOrKeyword(std::vector<Token>& out) {
-    int sl = line_, sc = col_;
-    std::string text;
-    while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') text += advance();
+    int const sl = line_, sc = col_;
+    std::string sourceName;
+    bool first = true;
+    while (!atEnd()) {
+        char32_t cp = 0;
+        std::size_t length = 0;
+        if (!unicode_data::decodeUtf8At(src_, pos_, cp, length)) break;
+        if (first ? !unicode_data::isXidStart(cp) : !unicode_data::isXidContinue(cp)) break;
+        for (std::size_t i = 0; i < length; ++i) sourceName += advance();
+        first = false;
+    }
+
+    // Python recognizes hard keywords by their literal ASCII spelling, then
+    // normalizes NAME tokens to NFKC for identifier binding. In particular,
+    // a full-width spelling of `if` is a NAME whose normalized identifier is
+    // `if`, not the `if` keyword.
     TokenType type = TokenType::Name;
-    if (auto it = kKeywords.find(text); it != kKeywords.end()) type = it->second;
-    out.push_back(make(type, text, sl, sc));
+    if (auto it = kKeywords.find(sourceName); it != kKeywords.end()) type = it->second;
+    std::string text = sourceName;
+    if (type == TokenType::Name) {
+        text = unicode_data::normalizeNfkcIdentifier(sourceName);
+        if (text != sourceName && (text == "None" || text == "True" || text == "False")) {
+            diags_.error(sl, sc, std::format("identifier normalizes to reserved constant '{}'", text));
+        }
+    }
+    out.push_back(make(type, std::move(text), sl, sc));
 }
 
 std::vector<Token> Lexer::tokenize() {
@@ -421,8 +490,8 @@ std::vector<Token> Lexer::tokenize() {
         if (c == '.' && std::isdigit(static_cast<unsigned char>(peek(1)))) { lexNumber(out); continue; }
 
         // String prefixes: u/U (legacy Unicode marker), f/F (f-string),
-        // r/R (raw), rf/fr/Rf/fR/etc. (raw f-string), b/B, and rb/br
-        // combos (bytes literals). Prefix letters are checked
+        // t/T (template string), r/R (raw), rf/fr and rt/tr combos,
+        // b/B, and rb/br bytes literals. Prefix letters are checked
         // case-insensitively, matching CPython.
         {
             auto isQuote = [](char ch) { return ch == '"' || ch == '\''; };
@@ -440,6 +509,17 @@ std::vector<Token> Lexer::tokenize() {
             if (c0 == 'f' && isQuote(peek(1))) {
                 advance();
                 lexString(out, /*isF=*/true, /*isRaw=*/false);
+                continue;
+            }
+            if (c0 == 't' && isQuote(peek(1))) {
+                advance();
+                lexString(out, /*isF=*/false, /*isRaw=*/false, /*isBytes=*/false, /*isT=*/true);
+                continue;
+            }
+            if ((c0 == 'r' && c1 == 't' && isQuote(peek(2))) ||
+                (c0 == 't' && c1 == 'r' && isQuote(peek(2)))) {
+                advance(); advance();
+                lexString(out, /*isF=*/false, /*isRaw=*/true, /*isBytes=*/false, /*isT=*/true);
                 continue;
             }
             if (c0 == 'r' && isQuote(peek(1))) {
@@ -464,7 +544,27 @@ std::vector<Token> Lexer::tokenize() {
             }
         }
 
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') { lexNameOrKeyword(out); continue; }
+        char32_t identifierCodepoint = 0;
+        std::size_t identifierLength = 0;
+        if (unicode_data::decodeUtf8At(src_, pos_, identifierCodepoint, identifierLength) &&
+            unicode_data::isXidStart(identifierCodepoint)) {
+            lexNameOrKeyword(out);
+            continue;
+        }
+        if (static_cast<unsigned char>(c) >= 0x80) {
+            int const sl = line_, sc = col_;
+            char32_t invalidCodepoint = 0;
+            std::size_t invalidLength = 0;
+            if (!unicode_data::decodeUtf8At(src_, pos_, invalidCodepoint, invalidLength)) {
+                diags_.error(sl, sc, "invalid UTF-8 byte in source");
+                advance();
+            } else {
+                for (std::size_t i = 0; i < invalidLength; ++i) advance();
+                diags_.error(sl, sc, std::format("unexpected character U+{:04X}",
+                                                  static_cast<unsigned int>(invalidCodepoint)));
+            }
+            continue;
+        }
 
         if (c == '"' || c == '\'') { lexString(out, false); continue; }
 

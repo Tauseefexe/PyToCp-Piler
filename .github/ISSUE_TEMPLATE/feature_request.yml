@@ -1,26 +1,36 @@
 name: Feature request
-description: Suggest a language, runtime, or tooling improvement
+description: Propose a focused addition to the documented Python feature profile.
 title: "[Feature]: "
+labels: [enhancement]
 body:
-  - type: textarea
-    id: problem
+  - type: markdown
     attributes:
-      label: Problem or use case
-      description: What are you trying to do, and what limitation blocks it?
+      value: PyToCp-Piler targets a bounded Python profile. A small, testable use case and CPython reference are especially helpful.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Problem and use case
+      description: What are you trying to compile, and what prevents it today?
     validations:
       required: true
   - type: textarea
-    id: proposal
+    id: example
     attributes:
-      label: Proposed behavior
-      description: Describe the behavior you would expect, preferably with a short Python example.
+      label: Minimal Python example
       render: python
     validations:
       required: true
-  - type: textarea
-    id: compatibility
+  - type: input
+    id: cpython
     attributes:
-      label: CPython reference and compatibility notes
-      description: If applicable, include what CPython does and any performance or compatibility trade-offs.
+      label: CPython version and expected behavior
+      placeholder: CPython 3.15.2
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: What would count as a useful first version?
+      description: Prefer a narrow initial slice over “full compatibility.”
     validations:
       required: false

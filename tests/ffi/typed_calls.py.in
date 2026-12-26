@@ -1,0 +1,68 @@
+import ctypes as ct
+from ctypes import CDLL as load_native, c_int as Int32, ArgumentError
+
+lib = load_native("@DLL_PATH@")
+
+# The function is defined before its ABI declaration but called after the
+# declaration statements execute, matching ordinary Python execution order.
+def add_pair(values):
+    return lib.ffi_add_i32(*values)
+
+# This exact integer accumulation shape can use a guarded native C++ kernel:
+# every call has declared c_int inputs/return, and overflow deoptimizes before
+# any native calls so Python's arbitrary-precision fallback remains correct.
+def accumulate_adds(count):
+    total = 0
+    for i in range(count):
+        total += lib.ffi_add_i32(i, 1)
+    return total
+
+lib.ffi_add_i32.argtypes = [Int32, ct.c_int]
+lib.ffi_add_i32.restype = ct.c_int
+lib.ffi_scale.argtypes = [ct.c_double, ct.c_double]
+lib.ffi_scale.restype = ct.c_double
+lib.ffi_flip.argtypes = [ct.c_bool]
+lib.ffi_flip.restype = ct.c_bool
+lib.ffi_byte_length.argtypes = [ct.c_char_p]
+lib.ffi_byte_length.restype = ct.c_int
+lib.ffi_echo.argtypes = [ct.c_char_p]
+lib.ffi_echo.restype = ct.c_char_p
+lib.ffi_constant_bytes.argtypes = []
+lib.ffi_constant_bytes.restype = ct.c_char_p
+lib.ffi_default_int.argtypes = []
+# Leaving restype unset retains ctypes' default c_int result.
+lib.ffi_noop.argtypes = []
+lib.ffi_noop.restype = None
+
+print("kernel", accumulate_adds(32))
+print("kernel-empty", accumulate_adds(0))
+print("kernel-big-negative", accumulate_adds(-(1 << 100)))
+print(lib.ffi_add_i32((1 << 40) + 5, 7))
+print(lib.ffi_scale(2.5, 4))
+print(lib.ffi_flip(False))
+print(lib.ffi_byte_length(b"A\x00BCD"))
+print(lib.ffi_echo(b"hello\x00discarded"))
+print(lib.ffi_echo(None))
+print(lib.ffi_constant_bytes())
+print(lib.ffi_default_int())
+print(lib.ffi_noop())
+
+# A star-argument call uses generic Python call dispatch, then reaches the
+# same cached typed function pointer once the runtime shape is known.
+print(add_pair((13, 29)))
+
+# Extra arguments take generic dispatch; the declared arguments retain
+# their explicit conversions and the non-variadic fixture ignores extras.
+print(lib.ffi_add_i32(1, 2, 3))
+
+# Too few arguments fail at runtime through generic dispatch. Conversion
+# failures surface as ctypes.ArgumentError, not a bare TypeError.
+try:
+    lib.ffi_add_i32(1)
+except TypeError:
+    print("arity-error")
+
+try:
+    lib.ffi_byte_length("not bytes")
+except ArgumentError:
+    print("charp-error")

@@ -114,6 +114,9 @@ print(b"hello".rfind(b"l"))
 print(b"hello".index(b"e"))
 print(b"hello".rindex(b"l"))
 print(b"hello".find(b"h", 2**100))
+print(b"hello".find(b"ell", None, None))
+print(b"hello".find(b"ell", 2, None))
+print(b"hello".find(b"ell", None, 2))
 
 class ByteNeedle:
     def __index__(self):

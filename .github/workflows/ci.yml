@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -9,18 +10,46 @@ permissions:
   contents: read
 
 jobs:
-  linux-cpython-parity:
-    name: Linux build and CPython parity
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  linux-cpython-differential:
+    name: Linux · CPython 3.15.2 differential suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Set up CPython
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
+      - name: Install CPython build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl zlib1g-dev libssl-dev \
+            libbz2-dev libreadline-dev libsqlite3-dev libffi-dev liblzma-dev \
+            libncursesw5-dev tk-dev
 
-      - name: Build and compare examples with CPython
-        run: make test
+      - name: Build pinned CPython oracle
+        run: echo "PYTHON=$(JOBS=2 bash tests/bootstrap_cpython315_oracle.sh)" >> "$GITHUB_ENV"
+
+      - name: Run syntax, helper, and 18-fixture differential suites
+        run: make test-python315-grammar CXX=g++ PYTHON="$PYTHON"
+
+  windows-msvc-smoke:
+    name: Windows · MSVC build and CLI smoke test
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build and smoke-test with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSINSTALLDIR=%%i"
+          call "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          call build.bat --portable
+          if errorlevel 1 exit /b 1
+          build\pytocppiler.exe --version
+          if errorlevel 1 exit /b 1
+          build\pytocppiler.exe check examples\terminal_demo.py
+          if errorlevel 1 exit /b 1
+          build\pytocppiler.exe run examples\terminal_demo.py
+          if errorlevel 1 exit /b 1

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 760" role="img" aria-labelledby="title desc">
+  <title id="title">PyToCp-Piler compiler architecture</title>
+  <desc id="desc">Python source passes through the lexer, parser and AST, scope and type analysis, and C++ code generation. Generated C++ is compiled with the project runtime into a native executable. A pinned CPython interpreter serves as the differential-test oracle.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#081321"/><stop offset="1" stop-color="#13223b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#75e4c3"/><stop offset="1" stop-color="#9db4ff"/>
+    </linearGradient>
+    <style>
+      .title{font:700 28px system-ui,sans-serif;fill:#f3f7ff}
+      .subtitle{font:15px system-ui,sans-serif;fill:#adbed8}
+      .head{font:700 17px system-ui,sans-serif;fill:#f3f7ff}
+      .body{font:14px system-ui,sans-serif;fill:#c5d2e6}
+      .mono{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#b6f1df}
+      .small{font:12px system-ui,sans-serif;fill:#9fb1cd}
+      .card{fill:#14243b;stroke:#3b5274;stroke-width:1.5}
+      .arrow{fill:none;stroke:url(#accent);stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+      .dashed{fill:none;stroke:#a9b9d1;stroke-width:2;stroke-dasharray:7 7}
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#88e5ce"/>
+    </marker>
+    <marker id="arrowMuted" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#a9b9d1"/>
+    </marker>
+  </defs>
+  <rect width="1440" height="760" rx="28" fill="url(#bg)"/>
+  <text x="64" y="65" class="title">From Python source to a native application</text>
+  <text x="64" y="94" class="subtitle">Compiler stages are implemented in C++23; generated programs use PyToCp-Piler's runtime, not an embedded CPython.</text>
+
+  <g>
+    <rect x="55" y="156" width="190" height="160" rx="18" class="card"/>
+    <text x="78" y="194" class="head">Python input</text>
+    <text x="78" y="222" class="mono">program.py</text>
+    <text x="78" y="255" class="body">User source and</text>
+    <text x="78" y="276" class="body">module imports</text>
+
+    <rect x="300" y="156" width="190" height="160" rx="18" class="card"/>
+    <text x="323" y="194" class="head">Lexer</text>
+    <text x="323" y="222" class="mono">src/compiler/lexer.cpp</text>
+    <text x="323" y="255" class="body">Tokens, locations,</text>
+    <text x="323" y="276" class="body">source decoding</text>
+
+    <rect x="545" y="156" width="190" height="160" rx="18" class="card"/>
+    <text x="568" y="194" class="head">Parser + AST</text>
+    <text x="568" y="222" class="mono">parser.cpp · ast.hpp</text>
+    <text x="568" y="255" class="body">Syntax tree and</text>
+    <text x="568" y="276" class="body">validation</text>
+
+    <rect x="790" y="156" width="220" height="160" rx="18" class="card"/>
+    <text x="813" y="194" class="head">Scope + type analysis</text>
+    <text x="813" y="222" class="mono">codegen.cpp</text>
+    <text x="813" y="255" class="body">Bindings, captures,</text>
+    <text x="813" y="276" class="body">inference, fast paths</text>
+
+    <rect x="1065" y="156" width="190" height="160" rx="18" class="card"/>
+    <text x="1088" y="194" class="head">C++ codegen</text>
+    <text x="1088" y="222" class="mono">generated.cpp</text>
+    <text x="1088" y="255" class="body">Inspectable C++23</text>
+    <text x="1088" y="276" class="body">or --standalone</text>
+
+    <path d="M245 236h43" class="arrow" marker-end="url(#arrow)"/>
+    <path d="M490 236h43" class="arrow" marker-end="url(#arrow)"/>
+    <path d="M735 236h43" class="arrow" marker-end="url(#arrow)"/>
+    <path d="M1010 236h43" class="arrow" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect x="285" y="397" width="300" height="128" rx="18" class="card"/>
+    <text x="311" y="434" class="head">PyToCp-Piler runtime</text>
+    <text x="311" y="463" class="mono">runtime/pyrt.hpp</text>
+    <text x="311" y="493" class="body">Dynamic values · containers · exceptions · protocols</text>
+
+    <rect x="680" y="397" width="260" height="128" rx="18" class="card"/>
+    <text x="706" y="434" class="head">C++ toolchain</text>
+    <text x="706" y="463" class="mono">GCC · Clang · MSVC</text>
+    <text x="706" y="493" class="body">C++23 compile and link</text>
+
+    <rect x="1035" y="397" width="300" height="128" rx="18" fill="#17352f" stroke="#438c77" stroke-width="1.5"/>
+    <text x="1061" y="434" class="head">Native executable</text>
+    <text x="1061" y="463" class="mono">application binary</text>
+    <text x="1061" y="493" class="body">Runs without embedding CPython</text>
+
+    <path d="M1160 316v42H810v18" class="arrow" marker-end="url(#arrow)"/>
+    <path d="M585 461h83" class="arrow" marker-end="url(#arrow)"/>
+    <path d="M940 461h83" class="arrow" marker-end="url(#arrow)"/>
+  </g>
+
+  <g>
+    <rect x="55" y="602" width="1280" height="96" rx="18" fill="#111d31" stroke="#344964" stroke-width="1.5"/>
+    <text x="82" y="640" class="head">Differential verification</text>
+    <text x="82" y="668" class="body">CPython 3.15.2 oracle</text>
+    <path d="M275 654h140" class="dashed" marker-end="url(#arrowMuted)"/>
+    <text x="446" y="640" class="body">tests/run_tests.sh + focused syntax suites</text>
+    <text x="446" y="668" class="small">Compare stdout, stderr, exit status, and accepted/rejected syntax cases.</text>
+    <path d="M960 654h100" class="dashed" marker-end="url(#arrowMuted)"/>
+    <text x="1085" y="640" class="body">documented profile</text>
+    <text x="1085" y="668" class="small">not full CPython compatibility</text>
+  </g>
+</svg>

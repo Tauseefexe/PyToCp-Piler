@@ -1,0 +1,2 @@
+from python315_source_encoding_latin1_module import café
+print(café)

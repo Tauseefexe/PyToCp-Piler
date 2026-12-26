@@ -7,16 +7,18 @@
 //    set of possible kinds across every assignment reachable for that name
 //    within its own function (Python's own scoping rule: if/for/while never
 //    introduce a new scope, only `def` does). Proven `float` and `bool`
-//    locals can use raw native C++ storage. Python `int` locals always use
-//    `pyrt::Val`, even when currently small, so runtime arithmetic can
-//    promote them to BigInt without changing the variable's C++ type. Other
-//    dynamic/container values also use `pyrt::Val` - still compiled, never
-//    interpreted.
+//    locals can use raw native C++ storage. General Python `int` locals use
+//    `pyrt::Val` so runtime arithmetic can promote to BigInt. A restricted,
+//    guarded `_i64` body may use raw int64 locals when its shape is proven;
+//    out-of-range inputs or checked overflow fall back to the generic body.
+//    Other dynamic/container values also use `pyrt::Val` - still compiled,
+//    never interpreted.
 //  - Function parameters and return values keep a generic `pyrt::Val`
 //    overload for Python calling semantics. Eligible top-level functions
-//    can also receive a monomorphic native overload for proven float/bool
-//    call sites; Python `int` is not currently unboxed in these overloads.
-//    The generic version remains the fallback for every other call shape.
+//    can also receive a monomorphic `_fast` overload for proven float/bool
+//    call sites; Python `int` values stay boxed in that ordinary overload.
+//    A separate guarded `_i64` overload is narrow and retains the generic
+//    fallback for arbitrary-precision behavior.
 //  - Nested `def`s close over outer variables by reference, matching real
 //    Python's late-binding closures: any outer variable read by a nested
 //    function is "boxed" (a small heap cell, pyrt::Box<T>) in its owning
@@ -25,6 +27,7 @@
 //    see the same live cell).
 #include "pytocppiler/codegen.hpp"
 #include "pytocppiler/lexer.hpp"
+#include "pytocppiler/source_encoding.hpp"
 #include "pytocppiler/parser.hpp"
 #include <sstream>
 #include <unordered_map>
@@ -48,9 +51,46 @@ namespace {
 
 enum class SKind { Unknown, Int, Float, Bool, Str, List, Tuple, Dict, Set, NoneT, Dynamic };
 
-// Python integers stay represented as pyrt::Val throughout, including
-// specialized function bodies, so BigInt promotion never changes their
-// representation. Only proven float/bool values use native local/ABI types.
+enum class CtypesValueType { CInt, CDouble, CBool, CCharP, Void };
+
+struct CtypesFunctionSpec {
+    std::string libraryVariable;
+    std::string libraryPath;
+    std::string symbol;
+    std::vector<CtypesValueType> argumentTypes;
+    CtypesValueType returnType = CtypesValueType::CInt; // ctypes defaults restype to c_int
+    int libraryLine = 0;
+    bool hasArgumentTypes = false;
+    bool hasReturnType = false;
+};
+
+std::string ctypesCppType(CtypesValueType type) {
+    switch (type) {
+        case CtypesValueType::CInt: return "std::int32_t";
+        case CtypesValueType::CDouble: return "double";
+        case CtypesValueType::CBool: return "bool";
+        case CtypesValueType::CCharP: return "const char*";
+        case CtypesValueType::Void: return "void";
+    }
+    return "void";
+}
+
+std::string ctypesFunctionPointerType(CtypesFunctionSpec const& spec) {
+    std::string type = "pyrt::ffi::Cdecl<" + ctypesCppType(spec.returnType);
+    for (CtypesValueType argument : spec.argumentTypes)
+        type += ", " + ctypesCppType(argument);
+    return type + ">";
+}
+
+std::string ctypesFunctionKey(std::string const& libraryVariable, std::string const& symbol) {
+    return libraryVariable + '\x1f' + symbol;
+}
+
+// The generic and ordinary `_fast` Python-integer paths use pyrt::Val, so
+// BigInt promotion never changes their representation. A separate guarded
+// `_i64` body may use raw int64 only for a proven-safe shape and retains the
+// generic fallback. Otherwise only proven float/bool values use native
+// local/ABI types.
 bool isNativeKind(SKind k) { return k == SKind::Float || k == SKind::Bool; }
 bool isFastIntKind(SKind k) { return k == SKind::Int || k == SKind::Bool; }
 bool isFastPathKind(SKind k) { return k == SKind::Int || isNativeKind(k); }
@@ -64,8 +104,9 @@ std::string nativeCppType(SKind k) {
     }
 }
 std::string fastCppType(SKind k) {
-    // Integer-specialized overloads remain Val-boxed; only float/bool use
-    // native ABI types, preserving arbitrary-precision integer semantics.
+    // The ordinary `_fast` overload keeps Python ints Val-boxed; only
+    // float/bool use native ABI types here. A separate guarded `_i64` body
+    // handles restricted integer shapes and falls back to the Val overload.
     return k == SKind::Int ? "pyrt::Val" : nativeCppType(k);
 }
 std::string nativeDefault(SKind k) {
@@ -89,9 +130,9 @@ std::string nativeDefault(SKind k) {
 // `K::Int`, promoted to `K::BigInt` when needed), so the compiler folds
 // expressions such as `2**100` exactly and emits either an immediate small
 // integer or a BigInt construction for an out-of-range literal. This avoids
-// any compile-time overflow and preserves Python semantics; it is not a
-// workaround for an unboxed Python-int fast path (Python ints are not
-// currently stored as raw `std::int64_t` locals).
+// compile-time overflow and preserves Python semantics. Ordinary code keeps
+// the result boxed; guarded `_i64` emission accepts only proven in-range
+// constants, while an oversized literal disqualifies that specialization.
 //
 // A compact base-10-string, sign+magnitude representation (NOT
 // pyrt::BigInt's base-2^32 binary limbs) is used here deliberately: this
@@ -316,6 +357,7 @@ std::string fid(std::string const& name) { return "fn_" + name; }
 // by every ordinary local read via `pyrt::requireBound` (see `checkedRead`
 // below), set true by every ordinary local write (see `markBound` below).
 std::string ubid(std::string const& name) { return "__ub_" + name; }
+std::string globalBoundId(std::string const& name) { return "pyrt_global_bound_" + name; }
 
 // ---------------------------------------------------------------------
 // Lambda hoisting (pre-pass, runs before any scope/type analysis): every
@@ -331,6 +373,7 @@ std::string ubid(std::string const& name) { return "__ub_" + name; }
 // so each lands in the correct lexical scope.
 // ---------------------------------------------------------------------
 void hoistLambdasInStmts(std::vector<Stmt>& stmts);
+void hoistLambdasInAssignTarget(AssignTarget& target);
 
 void hoistLambdasInExpr(ExprPtr& e, std::vector<Stmt>& out) {
     if (!e) return;
@@ -374,7 +417,10 @@ void hoistLambdasInExpr(ExprPtr& e, std::vector<Stmt>& out) {
     hoistLambdasInExpr(e->sliceStart, out);
     hoistLambdasInExpr(e->sliceStop, out);
     hoistLambdasInExpr(e->sliceStep, out);
-    for (auto& part : e->fstringParts) if (part.isExpr) hoistLambdasInExpr(part.expr, out);
+    for (auto& part : e->fstringParts) {
+        if (part.isExpr) hoistLambdasInExpr(part.expr, out);
+        hoistLambdasInExpr(part.formatExpr, out);
+    }
     hoistLambdasInExpr(e->ternCond, out);
     // A lambda nested inside a comprehension's clauses/element/dict-value
     // must NOT hoist into `out` (the statement enclosing the WHOLE
@@ -389,17 +435,41 @@ void hoistLambdasInExpr(ExprPtr& e, std::vector<Stmt>& out) {
     // re-emits at the matching point inside the generated nested loop/if-
     // chain on every pass through it, and which every scope-building pass
     // that needs to see it (collectLocalsOne, collectFreeRefs, inferAll -
-    // see their own `forEachComprehensionHoisted` sweep calls) discovers
-    // via `forEachComprehensionHoisted` rather than ordinary statement-
+    // see their own `forEachEmbeddedHoistedStmts` sweep calls) discovers
+    // via `forEachEmbeddedHoistedStmts` rather than ordinary statement-
     // list position.
     for (auto& cl : e->compClauses) {
         hoistLambdasInExpr(cl.iter, cl.iterHoisted);
+        for (auto& target : cl.nestedTargets) hoistLambdasInAssignTarget(target);
         cl.condHoisted.resize(cl.conditions.size());
         for (std::size_t ci = 0; ci < cl.conditions.size(); ++ci) hoistLambdasInExpr(cl.conditions[ci], cl.condHoisted[ci]);
     }
     hoistLambdasInExpr(e->compElement, e->elementHoisted);
     hoistLambdasInExpr(e->compDictValue, e->dictValueHoisted);
 }
+
+void hoistLambdasInAssignTarget(AssignTarget& target) {
+    if (target.isTuple) {
+        for (auto& item : target.items) hoistLambdasInAssignTarget(item);
+    } else if (target.isSubscript) {
+        hoistLambdasInExpr(target.subscriptContainer, target.subscriptContainerHoisted);
+        hoistLambdasInExpr(target.subscriptIndex, target.subscriptIndexHoisted);
+    } else if (target.isSlice) {
+        hoistLambdasInExpr(target.sliceContainer, target.sliceContainerHoisted);
+        hoistLambdasInExpr(target.sliceStart, target.sliceStartHoisted);
+        hoistLambdasInExpr(target.sliceStop, target.sliceStopHoisted);
+        hoistLambdasInExpr(target.sliceStep, target.sliceStepHoisted);
+    } else if (target.isAttribute) {
+        hoistLambdasInExpr(target.attrObject, target.attrObjectHoisted);
+    }
+}
+
+void walkAssignTargetExprs(AssignTarget const& t, std::function<void(Expr const*)> const& cb);
+void walkAssignTargetEmbeddedStmts(AssignTarget const& t, std::function<void(std::vector<Stmt> const&)> const& cb);
+void walkStmtTargetEmbeddedStmts(Stmt const& s, std::function<void(std::vector<Stmt> const&)> const& cb);
+void walkAssignTargetEmbeddedStmts(AssignTarget& t, std::function<void(std::vector<Stmt>&)> const& cb);
+void walkStmtTargetEmbeddedStmts(Stmt& s, std::function<void(std::vector<Stmt>&)> const& cb);
+void forEachEmbeddedHoistedStmtsMutable(Stmt& s, std::function<void(std::vector<Stmt>&)> const& cb);
 
 // Recursively invokes cb(e) for `e` and every expression node reachable
 // from it (every operand/argument/comprehension-internal expression) -
@@ -423,15 +493,22 @@ void forEachSubExpr(Expr const* e, std::function<void(Expr const*)> const& cb) {
     forEachSubExpr(e->sliceStart.get(), cb);
     forEachSubExpr(e->sliceStop.get(), cb);
     forEachSubExpr(e->sliceStep.get(), cb);
-    for (auto const& part : e->fstringParts) if (part.isExpr) forEachSubExpr(part.expr.get(), cb);
+    for (auto const& part : e->fstringParts) {
+        if (part.isExpr) forEachSubExpr(part.expr.get(), cb);
+        forEachSubExpr(part.formatExpr.get(), cb);
+    }
     forEachSubExpr(e->ternCond.get(), cb);
     for (auto const& cl : e->compClauses) {
         forEachSubExpr(cl.iter.get(), cb);
+        for (auto const& t : cl.nestedTargets) walkAssignTargetExprs(t, [&](Expr const* targetExpr) { forEachSubExpr(targetExpr, cb); });
         for (auto const& c : cl.conditions) forEachSubExpr(c.get(), cb);
     }
     forEachSubExpr(e->compElement.get(), cb);
     forEachSubExpr(e->compDictValue.get(), cb);
 }
+
+void walkAssignTargetExprs(AssignTarget const& t, std::function<void(Expr const*)> const& cb);
+void mutateAssignTargetExprs(AssignTarget& t, std::function<void(ExprPtr&)> const& cb);
 
 // Every Expr field directly attached to a single statement (NOT counting
 // nested statement blocks like thenBody/elseBody/exceptClauses' bodies,
@@ -447,6 +524,7 @@ void forEachExprOfStmt(Stmt const& s, std::function<void(Expr const*)> const& cb
     cb(s.sliceTargetStart.get());
     cb(s.sliceTargetStop.get());
     cb(s.sliceTargetStep.get());
+    cb(s.attrTargetObject.get());
     for (auto const& ct : s.chainedTargets) {
         cb(ct.subscriptContainer.get());
         cb(ct.subscriptIndex.get());
@@ -454,31 +532,44 @@ void forEachExprOfStmt(Stmt const& s, std::function<void(Expr const*)> const& cb
         cb(ct.sliceStart.get());
         cb(ct.sliceStop.get());
         cb(ct.sliceStep.get());
+        cb(ct.attrObject.get());
+        if (ct.isNestedUnpack) walkAssignTargetExprs(ct.nestedUnpack, cb);
     }
+    for (auto const& t : s.nestedTargets) walkAssignTargetExprs(t, cb);
+    for (auto const& t : s.forNestedTargets) walkAssignTargetExprs(t, cb);
     cb(s.value.get());
     cb(s.cond.get());
     cb(s.forIter.get());
     for (auto const& p : s.params) cb(p.defaultValue.get());
+    for (auto const& decorator : s.decorators) cb(decorator.get());
+    for (auto const& item : s.withItems) cb(item.contextExpr.get());
     cb(s.exprStmtValue.get());
     cb(s.assertMsg.get());
     for (auto const& dt : s.delTargets) cb(dt.get());
+    cb(s.raiseFromValue.get());
+    cb(s.matchSubject.get());
+    for (auto const& clause : s.matchCases) cb(clause.guard.get());
 }
 
-// Finds every comprehension-hoisted lambda-def statement list reachable
-// from a single statement's own directly-attached expressions (including
-// arbitrarily deep comprehension-inside-comprehension nesting, via
-// forEachSubExpr's own recursion into compClauses/compElement/
-// compDictValue) and invokes `cb` once per non-empty hoisted vector
-// found. Used by collectLocalsOne/collectFreeRefs/inferAll to extend
-// their ordinary statement-list recursion to this new slot - see
-// hoistLambdasInExpr's comprehension branch for why it exists.
-void forEachComprehensionHoisted(Stmt const& s, std::function<void(std::vector<Stmt> const&)> const& cb) {
+// Finds every statement list embedded in a statement's target/expression
+// trees (including comprehension-positioned lambda hoists and the
+// per-target lambda/await slots added by nested target lowering), invoking
+// `cb` once per non-empty list. Scope construction and inference recurse
+// through these slots just as they do ordinary sibling statements.
+void forEachEmbeddedHoistedStmts(Stmt const& s, std::function<void(std::vector<Stmt> const&)> const& cb) {
+    walkStmtTargetEmbeddedStmts(s, cb);
+    if (!s.augRhsHoisted.empty()) cb(s.augRhsHoisted);
+    if (!s.assertMsgHoisted.empty()) cb(s.assertMsgHoisted);
+    if (!s.raiseFromHoisted.empty()) cb(s.raiseFromHoisted);
+    if (!s.whileCondHoisted.empty()) cb(s.whileCondHoisted);
+    for (auto const& target : s.delTargetHoisted) if (!target.empty()) cb(target);
     forEachExprOfStmt(s, [&](Expr const* e) {
         forEachSubExpr(e, [&](Expr const* sub) {
             if (sub->kind != ExprKind::ListComp && sub->kind != ExprKind::SetComp && sub->kind != ExprKind::DictComp) return;
             for (auto const& cl : sub->compClauses) {
                 if (!cl.iterHoisted.empty()) cb(cl.iterHoisted);
                 for (auto const& ch : cl.condHoisted) if (!ch.empty()) cb(ch);
+                for (auto const& t : cl.nestedTargets) walkAssignTargetEmbeddedStmts(t, cb);
             }
             if (!sub->elementHoisted.empty()) cb(sub->elementHoisted);
             if (!sub->dictValueHoisted.empty()) cb(sub->dictValueHoisted);
@@ -495,6 +586,7 @@ void hoistInStmtExprs(Stmt& s, std::vector<Stmt>& out) {
     hoistLambdasInExpr(s.sliceTargetStart, out);
     hoistLambdasInExpr(s.sliceTargetStop, out);
     hoistLambdasInExpr(s.sliceTargetStep, out);
+    hoistLambdasInExpr(s.attrTargetObject, out);
     for (auto& ct : s.chainedTargets) {
         hoistLambdasInExpr(ct.subscriptContainer, out);
         hoistLambdasInExpr(ct.subscriptIndex, out);
@@ -502,7 +594,11 @@ void hoistInStmtExprs(Stmt& s, std::vector<Stmt>& out) {
         hoistLambdasInExpr(ct.sliceStart, out);
         hoistLambdasInExpr(ct.sliceStop, out);
         hoistLambdasInExpr(ct.sliceStep, out);
+        hoistLambdasInExpr(ct.attrObject, out);
+        if (ct.isNestedUnpack) hoistLambdasInAssignTarget(ct.nestedUnpack);
     }
+    for (auto& target : s.nestedTargets) hoistLambdasInAssignTarget(target);
+    for (auto& target : s.forNestedTargets) hoistLambdasInAssignTarget(target);
     hoistLambdasInExpr(s.value, out);
     hoistLambdasInExpr(s.cond, out);
     hoistLambdasInExpr(s.forIter, out);
@@ -582,8 +678,39 @@ void hoistLambdasInStmts(std::vector<Stmt>& stmts) {
 // silently mishandled.
 // ---------------------------------------------------------------------
 bool isAwaitCallExpr(Expr const* e) {
-    return e && e->kind == ExprKind::Call && e->lhs && e->lhs->kind == ExprKind::Name && e->lhs->strVal == "__awaitVal";
+    return e && e->kind == ExprKind::Call && e->isAwaitExpression;
 }
+
+// Parentheses do not change whether a source expression is a standalone
+// yield/yield-from form, but the parser preserves them as Group nodes.
+Expr const* unwrapExprGroups(Expr const* expr) {
+    while (expr && expr->kind == ExprKind::Group) expr = expr->lhs.get();
+    return expr;
+}
+
+Expr const* directYieldFromExpr(Expr const* expr) {
+    Expr const* ungrouped = unwrapExprGroups(expr);
+    return ungrouped && ungrouped->kind == ExprKind::Yield && ungrouped->op == "from"
+        ? ungrouped : nullptr;
+}
+
+// True when an expression executed in the current code block contains a
+// yield. A lambda body is a separate function scope, so it is intentionally
+// excluded; its parameter defaults do execute at the lambda's definition
+// point and therefore still belong to the current block.
+bool exprContainsYield(Expr const* expr) {
+    if (!expr) return false;
+    bool found = false;
+    forEachSubExpr(expr, [&](Expr const* sub) {
+        if (sub->kind == ExprKind::Yield) found = true;
+        if (sub->kind == ExprKind::Lambda) {
+            for (auto const& param : sub->lambdaParams)
+                if (exprContainsYield(param.defaultValue.get())) found = true;
+        }
+    });
+    return found;
+}
+
 // Conservative "does this subtree contain an await ANYWHERE" check, used
 // only to decide whether to raise one of the three diagnostics above -
 // deliberately recurses into every field unconditionally (unlike
@@ -603,10 +730,18 @@ bool exprContainsAwaitDiag(Expr const* e) {
     if (exprContainsAwaitDiag(e->sliceStart.get())) return true;
     if (exprContainsAwaitDiag(e->sliceStop.get())) return true;
     if (exprContainsAwaitDiag(e->sliceStep.get())) return true;
-    for (auto& part : e->fstringParts) if (part.isExpr && exprContainsAwaitDiag(part.expr.get())) return true;
+    for (auto& part : e->fstringParts) {
+        if (part.isExpr && exprContainsAwaitDiag(part.expr.get())) return true;
+        if (exprContainsAwaitDiag(part.formatExpr.get())) return true;
+    }
     if (exprContainsAwaitDiag(e->ternCond.get())) return true;
     for (auto& cl : e->compClauses) {
         if (exprContainsAwaitDiag(cl.iter.get())) return true;
+        for (auto const& t : cl.nestedTargets) {
+            bool found = false;
+            walkAssignTargetExprs(t, [&](Expr const* targetExpr) { if (exprContainsAwaitDiag(targetExpr)) found = true; });
+            if (found) return true;
+        }
         for (auto& c : cl.conditions) if (exprContainsAwaitDiag(c.get())) return true;
     }
     if (exprContainsAwaitDiag(e->compElement.get())) return true;
@@ -632,9 +767,38 @@ void hoistAwaitsInExpr(ExprPtr& e, std::vector<Stmt>& out, DiagnosticEngine& dia
             return;
         }
         case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp: {
+            if (e->isGenExp) {
+                // A generator expression's leftmost iterable is evaluated in
+                // the surrounding async function at creation time, so an
+                // `await` there can be hoisted just like one in any other
+                // eagerly-evaluated expression. Await in later clauses,
+                // filters, or results would make this an async generator and
+                // remains explicitly unsupported.
+                bool deferredAwait = exprContainsAwaitDiag(e->compElement.get()) ||
+                                     exprContainsAwaitDiag(e->compDictValue.get());
+                for (std::size_t i = 0; i < e->compClauses.size(); ++i) {
+                    CompClause const& clause = e->compClauses[i];
+                    if (i != 0 && exprContainsAwaitDiag(clause.iter.get())) deferredAwait = true;
+                    for (auto const& target : clause.nestedTargets)
+                        walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                            if (exprContainsAwaitDiag(targetExpr)) deferredAwait = true;
+                        });
+                    for (auto const& condition : clause.conditions)
+                        if (exprContainsAwaitDiag(condition.get())) deferredAwait = true;
+                }
+                if (deferredAwait)
+                    diags.error(e->line, 1, "asynchronous generator expressions are not supported");
+                if (!e->compClauses.empty())
+                    hoistAwaitsInExpr(e->compClauses.front().iter, out, diags);
+                return;
+            }
+
             bool hasAwait = exprContainsAwaitDiag(e->compElement.get()) || exprContainsAwaitDiag(e->compDictValue.get());
             for (auto& cl : e->compClauses) {
                 if (exprContainsAwaitDiag(cl.iter.get())) hasAwait = true;
+                for (auto const& t : cl.nestedTargets) {
+                    walkAssignTargetExprs(t, [&](Expr const* targetExpr) { if (exprContainsAwaitDiag(targetExpr)) hasAwait = true; });
+                }
                 for (auto& c : cl.conditions) if (exprContainsAwaitDiag(c.get())) hasAwait = true;
             }
             if (hasAwait) diags.error(e->line, 1, "'await' inside a list/set/dict comprehension is not supported by this engine");
@@ -657,7 +821,10 @@ void hoistAwaitsInExpr(ExprPtr& e, std::vector<Stmt>& out, DiagnosticEngine& dia
     hoistAwaitsInExpr(e->sliceStart, out, diags);
     hoistAwaitsInExpr(e->sliceStop, out, diags);
     hoistAwaitsInExpr(e->sliceStep, out, diags);
-    for (auto& part : e->fstringParts) if (part.isExpr) hoistAwaitsInExpr(part.expr, out, diags);
+    for (auto& part : e->fstringParts) {
+        if (part.isExpr) hoistAwaitsInExpr(part.expr, out, diags);
+        hoistAwaitsInExpr(part.formatExpr, out, diags);
+    }
     if (isAwaitCallExpr(e.get())) {
         int line = e->line;
         static int counter = 0;
@@ -670,24 +837,56 @@ void hoistAwaitsInExpr(ExprPtr& e, std::vector<Stmt>& out, DiagnosticEngine& dia
     }
 }
 
+void hoistAwaitsInAssignTarget(AssignTarget& target, DiagnosticEngine& diags) {
+    if (target.isTuple) {
+        for (auto& item : target.items) hoistAwaitsInAssignTarget(item, diags);
+    } else if (target.isSubscript) {
+        hoistAwaitsInExpr(target.subscriptContainer, target.subscriptContainerHoisted, diags);
+        hoistAwaitsInExpr(target.subscriptIndex, target.subscriptIndexHoisted, diags);
+    } else if (target.isSlice) {
+        hoistAwaitsInExpr(target.sliceContainer, target.sliceContainerHoisted, diags);
+        hoistAwaitsInExpr(target.sliceStart, target.sliceStartHoisted, diags);
+        hoistAwaitsInExpr(target.sliceStop, target.sliceStopHoisted, diags);
+        hoistAwaitsInExpr(target.sliceStep, target.sliceStepHoisted, diags);
+    } else if (target.isAttribute) {
+        hoistAwaitsInExpr(target.attrObject, target.attrObjectHoisted, diags);
+    }
+}
+
 void hoistInStmtAwaits(Stmt& s, std::vector<Stmt>& out, DiagnosticEngine& diags) {
     for (auto& a : s.args) hoistAwaitsInExpr(a, out, diags);
     for (auto& kw : s.kwargs) hoistAwaitsInExpr(kw.value, out, diags);
-    hoistAwaitsInExpr(s.subscriptTargetContainer, out, diags);
-    hoistAwaitsInExpr(s.subscriptTargetIndex, out, diags);
-    hoistAwaitsInExpr(s.sliceTargetContainer, out, diags);
-    hoistAwaitsInExpr(s.sliceTargetStart, out, diags);
-    hoistAwaitsInExpr(s.sliceTargetStop, out, diags);
-    hoistAwaitsInExpr(s.sliceTargetStep, out, diags);
+    bool const hasTargetSlots = s.kind == StmtKind::Assign || s.kind == StmtKind::AugAssign || s.kind == StmtKind::For;
+    std::vector<Stmt>& subscriptContainerPrelude = hasTargetSlots ? s.subscriptTargetContainerHoisted : out;
+    std::vector<Stmt>& subscriptIndexPrelude = hasTargetSlots ? s.subscriptTargetIndexHoisted : out;
+    std::vector<Stmt>& sliceContainerPrelude = hasTargetSlots ? s.sliceTargetContainerHoisted : out;
+    std::vector<Stmt>& sliceStartPrelude = hasTargetSlots ? s.sliceTargetStartHoisted : out;
+    std::vector<Stmt>& sliceStopPrelude = hasTargetSlots ? s.sliceTargetStopHoisted : out;
+    std::vector<Stmt>& sliceStepPrelude = hasTargetSlots ? s.sliceTargetStepHoisted : out;
+    std::vector<Stmt>& attrObjectPrelude = hasTargetSlots ? s.attrTargetObjectHoisted : out;
+    hoistAwaitsInExpr(s.subscriptTargetContainer, subscriptContainerPrelude, diags);
+    hoistAwaitsInExpr(s.subscriptTargetIndex, subscriptIndexPrelude, diags);
+    hoistAwaitsInExpr(s.sliceTargetContainer, sliceContainerPrelude, diags);
+    hoistAwaitsInExpr(s.sliceTargetStart, sliceStartPrelude, diags);
+    hoistAwaitsInExpr(s.sliceTargetStop, sliceStopPrelude, diags);
+    hoistAwaitsInExpr(s.sliceTargetStep, sliceStepPrelude, diags);
+    hoistAwaitsInExpr(s.attrTargetObject, attrObjectPrelude, diags);
     for (auto& ct : s.chainedTargets) {
-        hoistAwaitsInExpr(ct.subscriptContainer, out, diags);
-        hoistAwaitsInExpr(ct.subscriptIndex, out, diags);
-        hoistAwaitsInExpr(ct.sliceContainer, out, diags);
-        hoistAwaitsInExpr(ct.sliceStart, out, diags);
-        hoistAwaitsInExpr(ct.sliceStop, out, diags);
-        hoistAwaitsInExpr(ct.sliceStep, out, diags);
+        hoistAwaitsInExpr(ct.subscriptContainer, ct.subscriptContainerHoisted, diags);
+        hoistAwaitsInExpr(ct.subscriptIndex, ct.subscriptIndexHoisted, diags);
+        hoistAwaitsInExpr(ct.sliceContainer, ct.sliceContainerHoisted, diags);
+        hoistAwaitsInExpr(ct.sliceStart, ct.sliceStartHoisted, diags);
+        hoistAwaitsInExpr(ct.sliceStop, ct.sliceStopHoisted, diags);
+        hoistAwaitsInExpr(ct.sliceStep, ct.sliceStepHoisted, diags);
+        hoistAwaitsInExpr(ct.attrObject, ct.attrObjectHoisted, diags);
+        if (ct.isNestedUnpack) hoistAwaitsInAssignTarget(ct.nestedUnpack, diags);
     }
-    hoistAwaitsInExpr(s.value, out, diags);
+    for (auto& target : s.nestedTargets) hoistAwaitsInAssignTarget(target, diags);
+    for (auto& target : s.forNestedTargets) hoistAwaitsInAssignTarget(target, diags);
+    if (s.kind == StmtKind::AugAssign)
+        hoistAwaitsInExpr(s.value, s.augRhsHoisted, diags);
+    else
+        hoistAwaitsInExpr(s.value, out, diags);
     if (s.kind == StmtKind::While) {
         // See this pass's own doc comment above - a `while` condition is
         // re-evaluated every iteration, so an `await` there can't be
@@ -701,16 +900,31 @@ void hoistInStmtAwaits(Stmt& s, std::vector<Stmt>& out, DiagnosticEngine& diags)
     hoistAwaitsInExpr(s.forIter, out, diags);
     for (auto& p : s.params) hoistAwaitsInExpr(p.defaultValue, out, diags);
     hoistAwaitsInExpr(s.exprStmtValue, out, diags);
-    hoistAwaitsInExpr(s.assertMsg, out, diags);
-    for (auto& dt : s.delTargets) hoistAwaitsInExpr(dt, out, diags);
+    if (s.kind == StmtKind::Assert)
+        hoistAwaitsInExpr(s.assertMsg, s.assertMsgHoisted, diags);
+    else
+        hoistAwaitsInExpr(s.assertMsg, out, diags);
+    if (s.kind == StmtKind::Del) {
+        s.delTargetHoisted.resize(s.delTargets.size());
+        for (std::size_t target = 0; target < s.delTargets.size(); ++target)
+            hoistAwaitsInExpr(s.delTargets[target], s.delTargetHoisted[target], diags);
+    } else {
+        for (auto& target : s.delTargets) hoistAwaitsInExpr(target, out, diags);
+    }
 }
 
 void hoistAwaitsInStmts(std::vector<Stmt>& stmts, DiagnosticEngine& diags) {
     for (std::size_t i = 0; i < stmts.size(); ++i) {
         Stmt& s = stmts[i];
+        forEachEmbeddedHoistedStmtsMutable(s, [&](std::vector<Stmt>& embedded) {
+            hoistAwaitsInStmts(embedded, diags);
+        });
         switch (s.kind) {
             case StmtKind::If:
             case StmtKind::For:
+                hoistAwaitsInStmts(s.thenBody, diags);
+                hoistAwaitsInStmts(s.elseBody, diags);
+                break;
             case StmtKind::While:
                 hoistAwaitsInStmts(s.thenBody, diags);
                 hoistAwaitsInStmts(s.elseBody, diags);
@@ -730,6 +944,455 @@ void hoistAwaitsInStmts(std::vector<Stmt>& stmts, DiagnosticEngine& diags) {
         hoistInStmtAwaits(s, hoisted, diags);
         if (!hoisted.empty()) {
             stmts.insert(stmts.begin() + i, std::make_move_iterator(hoisted.begin()), std::make_move_iterator(hoisted.end()));
+            i += hoisted.size();
+        }
+    }
+}
+
+
+// A source-level yield is a suspension point, so it cannot remain buried in
+// one of emitExpr's generated IIFEs (subscripts, spread calls, print, boolops,
+// templates, and several other helpers). Lower each yield into a preceding
+// assignment whose RHS is a *direct* yield expression, then replace the
+// original node with the saved send-result name. When the yield is nested in
+// an eager expression, preceding operands are materialized first, in Python's
+// left-to-right order, so their side effects and values are not delayed until
+// after the generator resumes.
+int yieldLoweringTempCounter = 0;
+std::string nextYieldLoweringTemp() {
+    return "__pytocppiler_yield_" + std::to_string(yieldLoweringTempCounter++);
+}
+
+ExprPtr makeYieldLoweringName(std::string const& name, int line, int col) {
+    auto expr = std::make_unique<Expr>();
+    expr->kind = ExprKind::Name;
+    expr->line = line;
+    expr->col = col;
+    expr->strVal = name;
+    return expr;
+}
+
+Stmt makeYieldLoweringAssign(std::string const& name, ExprPtr value, int line, int col) {
+    Stmt stmt;
+    stmt.kind = StmtKind::Assign;
+    stmt.line = line;
+    stmt.col = col;
+    stmt.name = name;
+    stmt.value = std::move(value);
+    return stmt;
+}
+
+void hoistYieldsInExpr(ExprPtr& expr, std::vector<Stmt>& out, DiagnosticEngine& diags);
+
+void hoistYieldsInOrderedExprs(std::vector<ExprPtr*> const& exprs,
+                               std::vector<Stmt>& out, DiagnosticEngine& diags) {
+    std::vector<bool> containsYield(exprs.size(), false);
+    for (std::size_t i = 0; i < exprs.size(); ++i)
+        containsYield[i] = exprs[i] && exprContainsYield(exprs[i]->get());
+
+    for (std::size_t i = 0; i < exprs.size(); ++i) {
+        ExprPtr* slot = exprs[i];
+        if (!slot || !*slot) continue;
+        bool laterYield = false;
+        for (std::size_t j = i + 1; j < exprs.size(); ++j)
+            if (containsYield[j]) { laterYield = true; break; }
+
+        if (containsYield[i]) {
+            hoistYieldsInExpr(*slot, out, diags);
+            // The child may have a residual expression after one of its
+            // own yields, e.g. `call((yield x) + side_effect())`. Finish
+            // that value now, before suspending at a yield in a later
+            // sibling, rather than postponing it until after that resume.
+            if (laterYield) {
+                std::string const temp = nextYieldLoweringTemp();
+                int const line = (*slot)->line, col = (*slot)->col;
+                out.push_back(makeYieldLoweringAssign(temp, std::move(*slot), line, col));
+                *slot = makeYieldLoweringName(temp, line, col);
+            }
+        } else if (laterYield) {
+            // Python evaluates this whole earlier operand before reaching
+            // the later yield. Materializing even a simple Name preserves
+            // its value if the caller mutates that binding while suspended.
+            std::string const temp = nextYieldLoweringTemp();
+            int const line = (*slot)->line, col = (*slot)->col;
+            out.push_back(makeYieldLoweringAssign(temp, std::move(*slot), line, col));
+            *slot = makeYieldLoweringName(temp, line, col);
+        }
+    }
+}
+
+void hoistYieldsInCompare(ExprPtr& expr, std::vector<Stmt>& out, DiagnosticEngine& diags) {
+    // Chained comparisons short-circuit: operand 2 and every later operand
+    // is evaluated only if all earlier comparisons succeeded. A yield in
+    // one of those positions must stay inside the matching branch, not be
+    // hoisted unconditionally before the comparison.
+    std::string const previous = nextYieldLoweringTemp();
+    int const line = expr->line, col = expr->col;
+    hoistYieldsInExpr(expr->compareOperands[0], out, diags);
+    out.push_back(makeYieldLoweringAssign(previous, std::move(expr->compareOperands[0]), line, col));
+
+    std::string result;
+    for (std::size_t i = 1; i < expr->compareOperands.size(); ++i) {
+        std::vector<Stmt> stage;
+        hoistYieldsInExpr(expr->compareOperands[i], stage, diags);
+        std::string const current = nextYieldLoweringTemp();
+        stage.push_back(makeYieldLoweringAssign(current, std::move(expr->compareOperands[i]), line, col));
+
+        auto comparison = std::make_unique<Expr>();
+        comparison->kind = ExprKind::Compare;
+        comparison->line = line;
+        comparison->col = col;
+        comparison->compareOps.push_back(expr->compareOps[i - 1]);
+        comparison->compareOperands.push_back(makeYieldLoweringName(previous, line, col));
+        comparison->compareOperands.push_back(makeYieldLoweringName(current, line, col));
+        if (result.empty()) result = nextYieldLoweringTemp();
+        stage.push_back(makeYieldLoweringAssign(result, std::move(comparison), line, col));
+        stage.push_back(makeYieldLoweringAssign(previous, makeYieldLoweringName(current, line, col), line, col));
+
+        if (i == 1) {
+            for (Stmt& stmt : stage) out.push_back(std::move(stmt));
+        } else {
+            Stmt conditional;
+            conditional.kind = StmtKind::If;
+            conditional.line = line;
+            conditional.col = col;
+            conditional.cond = makeYieldLoweringName(result, line, col);
+            conditional.thenBody = std::move(stage);
+            out.push_back(std::move(conditional));
+        }
+    }
+
+    expr = makeYieldLoweringName(result, line, col);
+}
+
+void hoistYieldsInBoolOp(ExprPtr& expr, std::vector<Stmt>& out, DiagnosticEngine& diags) {
+    int const line = expr->line, col = expr->col;
+    hoistYieldsInExpr(expr->lhs, out, diags);
+    std::string const left = nextYieldLoweringTemp();
+    out.push_back(makeYieldLoweringAssign(left, std::move(expr->lhs), line, col));
+    std::string const result = nextYieldLoweringTemp();
+
+    std::vector<Stmt> rhsBranch;
+    hoistYieldsInExpr(expr->rhs, rhsBranch, diags);
+    rhsBranch.push_back(makeYieldLoweringAssign(result, std::move(expr->rhs), line, col));
+    std::vector<Stmt> leftBranch;
+    leftBranch.push_back(makeYieldLoweringAssign(result, makeYieldLoweringName(left, line, col), line, col));
+
+    Stmt conditional;
+    conditional.kind = StmtKind::If;
+    conditional.line = line;
+    conditional.col = col;
+    conditional.cond = makeYieldLoweringName(left, line, col);
+    conditional.hasElse = true;
+    if (expr->op == "and") {
+        conditional.thenBody = std::move(rhsBranch);
+        conditional.elseBody = std::move(leftBranch);
+    } else {
+        conditional.thenBody = std::move(leftBranch);
+        conditional.elseBody = std::move(rhsBranch);
+    }
+    out.push_back(std::move(conditional));
+    expr = makeYieldLoweringName(result, line, col);
+}
+
+void hoistYieldsInTernary(ExprPtr& expr, std::vector<Stmt>& out, DiagnosticEngine& diags) {
+    int const line = expr->line, col = expr->col;
+    hoistYieldsInExpr(expr->ternCond, out, diags);
+    std::string const condition = nextYieldLoweringTemp();
+    out.push_back(makeYieldLoweringAssign(condition, std::move(expr->ternCond), line, col));
+    std::string const result = nextYieldLoweringTemp();
+
+    std::vector<Stmt> trueBranch;
+    hoistYieldsInExpr(expr->lhs, trueBranch, diags);
+    trueBranch.push_back(makeYieldLoweringAssign(result, std::move(expr->lhs), line, col));
+    std::vector<Stmt> falseBranch;
+    hoistYieldsInExpr(expr->rhs, falseBranch, diags);
+    falseBranch.push_back(makeYieldLoweringAssign(result, std::move(expr->rhs), line, col));
+
+    Stmt conditional;
+    conditional.kind = StmtKind::If;
+    conditional.line = line;
+    conditional.col = col;
+    conditional.cond = makeYieldLoweringName(condition, line, col);
+    conditional.thenBody = std::move(trueBranch);
+    conditional.elseBody = std::move(falseBranch);
+    conditional.hasElse = true;
+    out.push_back(std::move(conditional));
+    expr = makeYieldLoweringName(result, line, col);
+}
+
+void hoistYieldsInExpr(ExprPtr& expr, std::vector<Stmt>& out, DiagnosticEngine& diags) {
+    if (!expr) return;
+
+    if (expr->kind == ExprKind::Yield) {
+        if (expr->lhs) hoistYieldsInExpr(expr->lhs, out, diags);
+        std::string const temp = nextYieldLoweringTemp();
+        int const line = expr->line, col = expr->col;
+        out.push_back(makeYieldLoweringAssign(temp, std::move(expr), line, col));
+        expr = makeYieldLoweringName(temp, line, col);
+        return;
+    }
+
+    if (expr->kind == ExprKind::BoolOp && exprContainsYield(expr->rhs.get())) {
+        hoistYieldsInBoolOp(expr, out, diags);
+        return;
+    }
+
+    if (expr->kind == ExprKind::Ternary &&
+        (exprContainsYield(expr->lhs.get()) || exprContainsYield(expr->rhs.get()))) {
+        hoistYieldsInTernary(expr, out, diags);
+        return;
+    }
+
+    if (expr->kind == ExprKind::Compare && expr->compareOperands.size() > 2) {
+        bool conditionalYield = false;
+        for (std::size_t i = 2; i < expr->compareOperands.size(); ++i)
+            if (exprContainsYield(expr->compareOperands[i].get())) conditionalYield = true;
+        if (conditionalYield) {
+            hoistYieldsInCompare(expr, out, diags);
+            return;
+        }
+    }
+
+    if (expr->kind == ExprKind::ListComp || expr->kind == ExprKind::SetComp ||
+        expr->kind == ExprKind::DictComp) {
+        if (expr->compClauses.empty()) return;
+        bool illegalYield = exprContainsYield(expr->compElement.get()) ||
+                            exprContainsYield(expr->compDictValue.get());
+        for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+            CompClause& clause = expr->compClauses[i];
+            if (i != 0 && exprContainsYield(clause.iter.get())) illegalYield = true;
+            for (auto const& condition : clause.conditions)
+                if (exprContainsYield(condition.get())) illegalYield = true;
+            for (auto const& target : clause.nestedTargets) {
+                walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                    if (exprContainsYield(targetExpr)) illegalYield = true;
+                });
+            }
+        }
+        if (illegalYield) {
+            char const* kind = expr->isGenExp ? "generator expression" :
+                expr->kind == ExprKind::ListComp ? "list comprehension" :
+                expr->kind == ExprKind::SetComp ? "set comprehension" : "dict comprehension";
+            diags.error(expr->line, expr->col,
+                std::string("'yield' inside ") + kind);
+        }
+        // CPython evaluates the leftmost iterable in the enclosing scope;
+        // yield is legal there even though it is forbidden in the implicit
+        // comprehension body/scope.
+        std::vector<ExprPtr*> firstIterable{&expr->compClauses.front().iter};
+        hoistYieldsInOrderedExprs(firstIterable, out, diags);
+        return;
+    }
+
+    std::vector<ExprPtr*> children;
+    switch (expr->kind) {
+        case ExprKind::Group: case ExprKind::Unary: case ExprKind::Attribute:
+        case ExprKind::Starred: case ExprKind::Walrus:
+            if (expr->lhs) children.push_back(&expr->lhs);
+            if (expr->kind == ExprKind::Walrus && expr->rhs) children.push_back(&expr->rhs);
+            break;
+        case ExprKind::Binary: case ExprKind::BoolOp:
+            if (expr->lhs) children.push_back(&expr->lhs);
+            if (expr->rhs) children.push_back(&expr->rhs);
+            break;
+        case ExprKind::Compare:
+            for (auto& operand : expr->compareOperands) children.push_back(&operand);
+            break;
+        case ExprKind::Call: case ExprKind::MethodCall:
+            if (expr->lhs) children.push_back(&expr->lhs);
+            for (auto& arg : expr->args) if (arg.value) children.push_back(&arg.value);
+            break;
+        case ExprKind::Subscript:
+            if (expr->lhs) children.push_back(&expr->lhs);
+            if (expr->isSlice) {
+                if (expr->sliceStart) children.push_back(&expr->sliceStart);
+                if (expr->sliceStop) children.push_back(&expr->sliceStop);
+                if (expr->sliceStep) children.push_back(&expr->sliceStep);
+            } else if (expr->rhs) children.push_back(&expr->rhs);
+            break;
+        case ExprKind::Slice:
+            if (expr->sliceStart) children.push_back(&expr->sliceStart);
+            if (expr->sliceStop) children.push_back(&expr->sliceStop);
+            if (expr->sliceStep) children.push_back(&expr->sliceStep);
+            break;
+        case ExprKind::ListLit: case ExprKind::TupleLit: case ExprKind::SetLit:
+            for (auto& element : expr->elements) if (element) children.push_back(&element);
+            break;
+        case ExprKind::DictLit:
+            for (std::size_t i = 0; i < expr->elements.size(); ++i) {
+                if (i < expr->keys.size() && expr->keys[i]) children.push_back(&expr->keys[i]);
+                if (expr->elements[i]) children.push_back(&expr->elements[i]);
+            }
+            break;
+        case ExprKind::FString:
+            for (auto& part : expr->fstringParts) {
+                if (part.isExpr && part.expr) children.push_back(&part.expr);
+                if (part.formatExpr) children.push_back(&part.formatExpr);
+            }
+            break;
+        case ExprKind::Ternary:
+            if (expr->ternCond) children.push_back(&expr->ternCond);
+            if (expr->lhs) children.push_back(&expr->lhs);
+            if (expr->rhs) children.push_back(&expr->rhs);
+            break;
+        case ExprKind::Lambda:
+            for (auto& param : expr->lambdaParams)
+                if (param.defaultValue) children.push_back(&param.defaultValue);
+            break;
+        default:
+            break;
+    }
+    hoistYieldsInOrderedExprs(children, out, diags);
+}
+
+void hoistYieldsInAssignTarget(AssignTarget& target, DiagnosticEngine& diags) {
+    if (target.isTuple) {
+        for (auto& item : target.items) hoistYieldsInAssignTarget(item, diags);
+    } else if (target.isSubscript) {
+        hoistYieldsInExpr(target.subscriptContainer, target.subscriptContainerHoisted, diags);
+        hoistYieldsInExpr(target.subscriptIndex, target.subscriptIndexHoisted, diags);
+    } else if (target.isSlice) {
+        hoistYieldsInExpr(target.sliceContainer, target.sliceContainerHoisted, diags);
+        hoistYieldsInExpr(target.sliceStart, target.sliceStartHoisted, diags);
+        hoistYieldsInExpr(target.sliceStop, target.sliceStopHoisted, diags);
+        hoistYieldsInExpr(target.sliceStep, target.sliceStepHoisted, diags);
+    } else if (target.isAttribute) {
+        hoistYieldsInExpr(target.attrObject, target.attrObjectHoisted, diags);
+    }
+}
+
+void hoistYieldsInStmtTargetExprs(Stmt& stmt, DiagnosticEngine& diags) {
+    hoistYieldsInExpr(stmt.subscriptTargetContainer, stmt.subscriptTargetContainerHoisted, diags);
+    hoistYieldsInExpr(stmt.subscriptTargetIndex, stmt.subscriptTargetIndexHoisted, diags);
+    hoistYieldsInExpr(stmt.sliceTargetContainer, stmt.sliceTargetContainerHoisted, diags);
+    hoistYieldsInExpr(stmt.sliceTargetStart, stmt.sliceTargetStartHoisted, diags);
+    hoistYieldsInExpr(stmt.sliceTargetStop, stmt.sliceTargetStopHoisted, diags);
+    hoistYieldsInExpr(stmt.sliceTargetStep, stmt.sliceTargetStepHoisted, diags);
+    hoistYieldsInExpr(stmt.attrTargetObject, stmt.attrTargetObjectHoisted, diags);
+    for (auto& target : stmt.nestedTargets) hoistYieldsInAssignTarget(target, diags);
+    for (auto& target : stmt.forNestedTargets) hoistYieldsInAssignTarget(target, diags);
+    for (auto& target : stmt.chainedTargets) {
+        hoistYieldsInExpr(target.subscriptContainer, target.subscriptContainerHoisted, diags);
+        hoistYieldsInExpr(target.subscriptIndex, target.subscriptIndexHoisted, diags);
+        hoistYieldsInExpr(target.sliceContainer, target.sliceContainerHoisted, diags);
+        hoistYieldsInExpr(target.sliceStart, target.sliceStartHoisted, diags);
+        hoistYieldsInExpr(target.sliceStop, target.sliceStopHoisted, diags);
+        hoistYieldsInExpr(target.sliceStep, target.sliceStepHoisted, diags);
+        hoistYieldsInExpr(target.attrObject, target.attrObjectHoisted, diags);
+        if (target.isNestedUnpack) hoistYieldsInAssignTarget(target.nestedUnpack, diags);
+    }
+}
+
+void hoistYieldsInStmts(std::vector<Stmt>& stmts, DiagnosticEngine& diags) {
+    for (std::size_t i = 0; i < stmts.size(); ++i) {
+        Stmt& stmt = stmts[i];
+        forEachEmbeddedHoistedStmtsMutable(stmt, [&](std::vector<Stmt>& embedded) {
+            hoistYieldsInStmts(embedded, diags);
+        });
+        switch (stmt.kind) {
+            case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                hoistYieldsInStmts(stmt.thenBody, diags);
+                hoistYieldsInStmts(stmt.elseBody, diags);
+                break;
+            case StmtKind::FunctionDef:
+                hoistYieldsInStmts(stmt.thenBody, diags);
+                break;
+            case StmtKind::Try:
+                hoistYieldsInStmts(stmt.thenBody, diags);
+                for (auto& clause : stmt.exceptClauses) hoistYieldsInStmts(clause.body, diags);
+                hoistYieldsInStmts(stmt.elseBody, diags);
+                hoistYieldsInStmts(stmt.finallyBody, diags);
+                break;
+            default:
+                break;
+        }
+
+        std::vector<Stmt> hoisted;
+        switch (stmt.kind) {
+            case StmtKind::Assign:
+                hoistYieldsInExpr(stmt.value, hoisted, diags);
+                hoistYieldsInStmtTargetExprs(stmt, diags);
+                break;
+            case StmtKind::AugAssign:
+                hoistYieldsInStmtTargetExprs(stmt, diags);
+                hoistYieldsInExpr(stmt.value, stmt.augRhsHoisted, diags);
+                break;
+            case StmtKind::Return:
+                hoistYieldsInExpr(stmt.value, hoisted, diags);
+                break;
+            case StmtKind::Raise:
+                // Python evaluates the raised exception expression before
+                // its explicit cause. Keep cause-side suspension in a
+                // dedicated slot so emitRaise can resume it only after the
+                // exception value has been constructed.
+                hoistYieldsInExpr(stmt.value, hoisted, diags);
+                hoistYieldsInExpr(stmt.raiseFromValue, stmt.raiseFromHoisted, diags);
+                break;
+            case StmtKind::ExprStmt:
+                hoistYieldsInExpr(stmt.exprStmtValue, hoisted, diags);
+                break;
+            case StmtKind::Print: {
+                std::vector<ExprPtr*> ordered;
+                for (auto& arg : stmt.args) if (arg) ordered.push_back(&arg);
+                for (auto& kwarg : stmt.kwargs) if (kwarg.value) ordered.push_back(&kwarg.value);
+                hoistYieldsInOrderedExprs(ordered, hoisted, diags);
+                break;
+            }
+            case StmtKind::If:
+                hoistYieldsInExpr(stmt.cond, hoisted, diags);
+                break;
+            case StmtKind::While:
+                // A while-test runs once per iteration. Keep any extracted
+                // yield work in a dedicated loop prelude rather than in the
+                // enclosing statement list, where it would run only once.
+                hoistYieldsInExpr(stmt.cond, stmt.whileCondHoisted, diags);
+                break;
+            case StmtKind::For:
+                hoistYieldsInStmtTargetExprs(stmt, diags);
+                hoistYieldsInExpr(stmt.forIter, hoisted, diags);
+                break;
+            case StmtKind::FunctionDef: {
+                std::vector<ExprPtr*> ordered;
+                for (auto& param : stmt.params) if (param.defaultValue) ordered.push_back(&param.defaultValue);
+                for (std::size_t d = stmt.decorators.size(); d-- > 0;)
+                    if (stmt.decorators[d]) ordered.push_back(&stmt.decorators[d]);
+                hoistYieldsInOrderedExprs(ordered, hoisted, diags);
+                break;
+            }
+            case StmtKind::Assert:
+                hoistYieldsInExpr(stmt.cond, hoisted, diags);
+                hoistYieldsInExpr(stmt.assertMsg, stmt.assertMsgHoisted, diags);
+                break;
+            case StmtKind::Del:
+                stmt.delTargetHoisted.resize(stmt.delTargets.size());
+                for (std::size_t target = 0; target < stmt.delTargets.size(); ++target)
+                    hoistYieldsInExpr(stmt.delTargets[target], stmt.delTargetHoisted[target], diags);
+                break;
+            default:
+                break;
+        }
+
+        if (!stmt.decorators.empty() && stmt.kind != StmtKind::FunctionDef) {
+            std::vector<ExprPtr*> decorators;
+            for (auto& decorator : stmt.decorators) if (decorator) decorators.push_back(&decorator);
+            hoistYieldsInOrderedExprs(decorators, hoisted, diags);
+        }
+        for (auto& arg : stmt.args) if (arg && stmt.kind != StmtKind::Print)
+            hoistYieldsInExpr(arg, hoisted, diags);
+        for (auto& kwarg : stmt.kwargs) if (kwarg.value && stmt.kind != StmtKind::Print)
+            hoistYieldsInExpr(kwarg.value, hoisted, diags);
+        if (stmt.assertMsg && stmt.kind != StmtKind::Assert)
+            hoistYieldsInExpr(stmt.assertMsg, hoisted, diags);
+        if (!stmt.withItems.empty()) {
+            for (auto& item : stmt.withItems) hoistYieldsInExpr(item.contextExpr, hoisted, diags);
+        }
+        if (stmt.matchSubject) hoistYieldsInExpr(stmt.matchSubject, hoisted, diags);
+
+        if (!hoisted.empty()) {
+            stmts.insert(stmts.begin() + static_cast<std::ptrdiff_t>(i),
+                         std::make_move_iterator(hoisted.begin()),
+                         std::make_move_iterator(hoisted.end()));
             i += hoisted.size();
         }
     }
@@ -809,13 +1472,20 @@ const std::unordered_set<std::string> kBuiltins = {
 };
 
 // ---------------------------------------------------------------------
-// Scope tree: one ScopeNode per function (plus one root for module level).
+// Scope tree: one root for module level, plus function and comprehension
+// ScopeNodes for Python lexical bindings.
 // ---------------------------------------------------------------------
 struct ScopeNode {
     Stmt const* def = nullptr; // null => module/root scope
     ScopeNode* parent = nullptr;
     std::vector<ScopeNode*> children;
     std::string name;
+    // A comprehension has a real implicit local scope for its iteration
+    // targets and body, but no Stmt::FunctionDef node of its own. Generator
+    // expressions use the same scope boundary while deferring that body;
+    // their owning Expr* is indexed by Codegen::genExpScopes_, while eager
+    // list/set/dict comprehensions use Codegen::compScopes_.
+    bool isComprehensionScope = false;
 
     std::unordered_set<std::string> locals;   // every name assigned anywhere directly in this scope
     std::unordered_set<std::string> params;
@@ -825,6 +1495,11 @@ struct ScopeNode {
     std::unordered_set<std::string> freeVars;  // names used here (or by a descendant) resolved to an ancestor
     std::unordered_set<std::string> globalDecls;   // names declared `global` anywhere in this function's body
     std::unordered_set<std::string> nonlocalDecls; // names declared `nonlocal` anywhere in this function's body
+    // Names that may be written from a non-module scope through `global`
+    // must use Dynamic storage even if the module also has a narrow-looking
+    // literal assignment: another function/class suite may rebind them to a
+    // different Python value kind.
+    std::unordered_set<std::string> crossScopeGlobals;
     std::unordered_map<std::string, ScopeNode*> nestedFuncScope;
 
     // Whole-program-call-site-driven specialization (see computeFastPaths):
@@ -836,9 +1511,14 @@ struct ScopeNode {
     // pyrt::Val entry point remains available for every other call shape and
     // for functions that need Python-style parameter rebinding.
     bool fastEligible = false;
-    // Reserved for the experimental unboxed-int tier. Intentionally false:
-    // the accepted implementation keeps all Python-int fast paths Val-boxed.
+    // Guarded int64 specialization: emitted only for a proven-safe body (or
+    // a narrowly recognized c_int FFI accumulation kernel). The Val entry
+    // point remains available and handles out-of-range inputs/overflow.
     bool fastI64Eligible = false;
+    bool fastI64CtypesKernel = false;
+    std::string fastI64CtypesFunctionKey;
+    std::string fastI64CtypesLoopVar;
+    std::string fastI64CtypesAccumulator;
     std::vector<SKind> fastParamKinds;
     // True only when this def is a *direct* statement in its owning
     // scope's own statement list (module top level, or directly in a
@@ -858,6 +1538,12 @@ struct ScopeNode {
     // root_`) before emitting a `fid(name)`/`fid(name)_fast(...)` call,
     // or they reference a C++ symbol that was never actually generated.
     bool topLevelStmt = false;
+    // Storage backing definition-time defaults for a plain module-level
+    // function. Its C++ body is emitted as a free function, so defaults
+    // must live in module storage and be initialized at the original `def`
+    // statement's execution point rather than recomputed on every call.
+    std::vector<std::string> topLevelDefaultStorage;
+    std::string topLevelDefaultsReadyStorage;
     // True exactly when this def's own `def` statement is a *direct*
     // statement of whatever body encloses it - i.e. NOT nested inside any
     // `if`/`for`/`while` block at that same level - regardless of
@@ -927,17 +1613,218 @@ struct ScopeNode {
 // Walks every Name leaf inside a (possibly nested) assignment-target tree,
 // e.g. for `a, (b, c) = ...` this visits "a", "b", "c".
 void walkAssignTargetNames(AssignTarget const& t, std::function<void(std::string const&)> const& cb) {
-    if (t.isTuple) { for (auto const& it : t.items) walkAssignTargetNames(it, cb); }
-    else cb(t.name);
+    if (t.isTuple) {
+        for (auto const& it : t.items) walkAssignTargetNames(it, cb);
+    } else if (!t.isSubscript && !t.isSlice && !t.isAttribute && !t.name.empty()) {
+        cb(t.name);
+    }
 }
 
-// Collects every `for`-target name bound by a comprehension's own clauses
-// (ListComp/SetComp/DictComp) - these are scoped to the comprehension
-// itself (matching real Python 3's comprehension-scoping rule, unlike this
-// engine's plain `for` loops, whose targets intentionally leak into the
-// enclosing function scope - see emitComprehension's design note). Used so
-// free-variable collection can correctly exclude them while still finding
-// genuinely free names referenced inside the comprehension.
+// Visits expression nodes embedded in a nested assignment target, in
+// receiver-then-index/bounds order. Name binding walkers intentionally use
+// walkAssignTargetNames instead; this visitor supports scope analysis,
+// lambda/await lowering, import rewriting, and call-site discovery.
+void walkAssignTargetExprs(AssignTarget const& t, std::function<void(Expr const*)> const& cb) {
+    if (t.isTuple) {
+        for (auto const& it : t.items) walkAssignTargetExprs(it, cb);
+    } else if (t.isSubscript) {
+        cb(t.subscriptContainer.get());
+        cb(t.subscriptIndex.get());
+    } else if (t.isSlice) {
+        cb(t.sliceContainer.get());
+        cb(t.sliceStart.get());
+        cb(t.sliceStop.get());
+        cb(t.sliceStep.get());
+    } else if (t.isAttribute) {
+        cb(t.attrObject.get());
+    }
+}
+
+void mutateAssignTargetExprs(AssignTarget& t, std::function<void(ExprPtr&)> const& cb) {
+    if (t.isTuple) {
+        for (auto& it : t.items) mutateAssignTargetExprs(it, cb);
+    } else if (t.isSubscript) {
+        cb(t.subscriptContainer);
+        cb(t.subscriptIndex);
+    } else if (t.isSlice) {
+        cb(t.sliceContainer);
+        cb(t.sliceStart);
+        cb(t.sliceStop);
+        cb(t.sliceStep);
+    } else if (t.isAttribute) {
+        cb(t.attrObject);
+    }
+}
+
+void walkAssignTargetEmbeddedStmts(AssignTarget const& t, std::function<void(std::vector<Stmt> const&)> const& cb) {
+    if (t.isTuple) {
+        for (auto const& item : t.items) walkAssignTargetEmbeddedStmts(item, cb);
+    } else if (t.isSubscript) {
+        if (!t.subscriptContainerHoisted.empty()) cb(t.subscriptContainerHoisted);
+        if (!t.subscriptIndexHoisted.empty()) cb(t.subscriptIndexHoisted);
+    } else if (t.isSlice) {
+        if (!t.sliceContainerHoisted.empty()) cb(t.sliceContainerHoisted);
+        if (!t.sliceStartHoisted.empty()) cb(t.sliceStartHoisted);
+        if (!t.sliceStopHoisted.empty()) cb(t.sliceStopHoisted);
+        if (!t.sliceStepHoisted.empty()) cb(t.sliceStepHoisted);
+    } else if (t.isAttribute && !t.attrObjectHoisted.empty()) {
+        cb(t.attrObjectHoisted);
+    }
+}
+
+void walkStmtTargetEmbeddedStmts(Stmt const& s, std::function<void(std::vector<Stmt> const&)> const& cb) {
+    if (!s.subscriptTargetContainerHoisted.empty()) cb(s.subscriptTargetContainerHoisted);
+    if (!s.subscriptTargetIndexHoisted.empty()) cb(s.subscriptTargetIndexHoisted);
+    if (!s.sliceTargetContainerHoisted.empty()) cb(s.sliceTargetContainerHoisted);
+    if (!s.sliceTargetStartHoisted.empty()) cb(s.sliceTargetStartHoisted);
+    if (!s.sliceTargetStopHoisted.empty()) cb(s.sliceTargetStopHoisted);
+    if (!s.sliceTargetStepHoisted.empty()) cb(s.sliceTargetStepHoisted);
+    if (!s.attrTargetObjectHoisted.empty()) cb(s.attrTargetObjectHoisted);
+    for (auto const& t : s.nestedTargets) walkAssignTargetEmbeddedStmts(t, cb);
+    for (auto const& t : s.forNestedTargets) walkAssignTargetEmbeddedStmts(t, cb);
+    for (auto const& ct : s.chainedTargets) {
+        if (!ct.subscriptContainerHoisted.empty()) cb(ct.subscriptContainerHoisted);
+        if (!ct.subscriptIndexHoisted.empty()) cb(ct.subscriptIndexHoisted);
+        if (!ct.sliceContainerHoisted.empty()) cb(ct.sliceContainerHoisted);
+        if (!ct.sliceStartHoisted.empty()) cb(ct.sliceStartHoisted);
+        if (!ct.sliceStopHoisted.empty()) cb(ct.sliceStopHoisted);
+        if (!ct.sliceStepHoisted.empty()) cb(ct.sliceStepHoisted);
+        if (!ct.attrObjectHoisted.empty()) cb(ct.attrObjectHoisted);
+        if (ct.isNestedUnpack) walkAssignTargetEmbeddedStmts(ct.nestedUnpack, cb);
+    }
+}
+
+void walkAssignTargetEmbeddedStmts(AssignTarget& t, std::function<void(std::vector<Stmt>&)> const& cb) {
+    if (t.isTuple) {
+        for (auto& item : t.items) walkAssignTargetEmbeddedStmts(item, cb);
+    } else if (t.isSubscript) {
+        if (!t.subscriptContainerHoisted.empty()) cb(t.subscriptContainerHoisted);
+        if (!t.subscriptIndexHoisted.empty()) cb(t.subscriptIndexHoisted);
+    } else if (t.isSlice) {
+        if (!t.sliceContainerHoisted.empty()) cb(t.sliceContainerHoisted);
+        if (!t.sliceStartHoisted.empty()) cb(t.sliceStartHoisted);
+        if (!t.sliceStopHoisted.empty()) cb(t.sliceStopHoisted);
+        if (!t.sliceStepHoisted.empty()) cb(t.sliceStepHoisted);
+    } else if (t.isAttribute && !t.attrObjectHoisted.empty()) {
+        cb(t.attrObjectHoisted);
+    }
+}
+
+void walkStmtTargetEmbeddedStmts(Stmt& s, std::function<void(std::vector<Stmt>&)> const& cb) {
+    if (!s.subscriptTargetContainerHoisted.empty()) cb(s.subscriptTargetContainerHoisted);
+    if (!s.subscriptTargetIndexHoisted.empty()) cb(s.subscriptTargetIndexHoisted);
+    if (!s.sliceTargetContainerHoisted.empty()) cb(s.sliceTargetContainerHoisted);
+    if (!s.sliceTargetStartHoisted.empty()) cb(s.sliceTargetStartHoisted);
+    if (!s.sliceTargetStopHoisted.empty()) cb(s.sliceTargetStopHoisted);
+    if (!s.sliceTargetStepHoisted.empty()) cb(s.sliceTargetStepHoisted);
+    if (!s.attrTargetObjectHoisted.empty()) cb(s.attrTargetObjectHoisted);
+    for (auto& t : s.nestedTargets) walkAssignTargetEmbeddedStmts(t, cb);
+    for (auto& t : s.forNestedTargets) walkAssignTargetEmbeddedStmts(t, cb);
+    for (auto& ct : s.chainedTargets) {
+        if (!ct.subscriptContainerHoisted.empty()) cb(ct.subscriptContainerHoisted);
+        if (!ct.subscriptIndexHoisted.empty()) cb(ct.subscriptIndexHoisted);
+        if (!ct.sliceContainerHoisted.empty()) cb(ct.sliceContainerHoisted);
+        if (!ct.sliceStartHoisted.empty()) cb(ct.sliceStartHoisted);
+        if (!ct.sliceStopHoisted.empty()) cb(ct.sliceStopHoisted);
+        if (!ct.sliceStepHoisted.empty()) cb(ct.sliceStepHoisted);
+        if (!ct.attrObjectHoisted.empty()) cb(ct.attrObjectHoisted);
+        if (ct.isNestedUnpack) walkAssignTargetEmbeddedStmts(ct.nestedUnpack, cb);
+    }
+}
+
+void forEachMutableSubExpr(ExprPtr& expr, std::function<void(Expr&)> const& cb) {
+    if (!expr) return;
+    Expr& e = *expr;
+    cb(e);
+    forEachMutableSubExpr(e.lhs, cb);
+    forEachMutableSubExpr(e.rhs, cb);
+    for (auto& item : e.elements) forEachMutableSubExpr(item, cb);
+    for (auto& key : e.keys) forEachMutableSubExpr(key, cb);
+    for (auto& arg : e.args) forEachMutableSubExpr(arg.value, cb);
+    for (auto& operand : e.compareOperands) forEachMutableSubExpr(operand, cb);
+    forEachMutableSubExpr(e.sliceStart, cb);
+    forEachMutableSubExpr(e.sliceStop, cb);
+    forEachMutableSubExpr(e.sliceStep, cb);
+    for (auto& part : e.fstringParts) {
+        if (part.isExpr) forEachMutableSubExpr(part.expr, cb);
+        forEachMutableSubExpr(part.formatExpr, cb);
+    }
+    forEachMutableSubExpr(e.ternCond, cb);
+    for (auto& clause : e.compClauses) {
+        forEachMutableSubExpr(clause.iter, cb);
+        for (auto& target : clause.nestedTargets)
+            mutateAssignTargetExprs(target, [&](ExprPtr& targetExpr) { forEachMutableSubExpr(targetExpr, cb); });
+        for (auto& condition : clause.conditions) forEachMutableSubExpr(condition, cb);
+    }
+    forEachMutableSubExpr(e.compElement, cb);
+    forEachMutableSubExpr(e.compDictValue, cb);
+}
+
+void forEachMutableExprOfStmt(Stmt& s, std::function<void(ExprPtr&)> const& cb) {
+    for (auto& arg : s.args) cb(arg);
+    for (auto& kwarg : s.kwargs) cb(kwarg.value);
+    cb(s.subscriptTargetContainer);
+    cb(s.subscriptTargetIndex);
+    cb(s.sliceTargetContainer);
+    cb(s.sliceTargetStart);
+    cb(s.sliceTargetStop);
+    cb(s.sliceTargetStep);
+    cb(s.attrTargetObject);
+    for (auto& chained : s.chainedTargets) {
+        cb(chained.subscriptContainer);
+        cb(chained.subscriptIndex);
+        cb(chained.sliceContainer);
+        cb(chained.sliceStart);
+        cb(chained.sliceStop);
+        cb(chained.sliceStep);
+        cb(chained.attrObject);
+        if (chained.isNestedUnpack)
+            mutateAssignTargetExprs(chained.nestedUnpack, cb);
+    }
+    for (auto& target : s.nestedTargets) mutateAssignTargetExprs(target, cb);
+    for (auto& target : s.forNestedTargets) mutateAssignTargetExprs(target, cb);
+    cb(s.value);
+    cb(s.cond);
+    cb(s.forIter);
+    for (auto& param : s.params) cb(param.defaultValue);
+    for (auto& decorator : s.decorators) cb(decorator);
+    cb(s.exprStmtValue);
+    cb(s.assertMsg);
+    for (auto& target : s.delTargets) cb(target);
+    cb(s.raiseFromValue);
+    cb(s.matchSubject);
+    for (auto& item : s.withItems) cb(item.contextExpr);
+    for (auto& clause : s.matchCases) cb(clause.guard);
+}
+
+void forEachEmbeddedHoistedStmtsMutable(Stmt& s, std::function<void(std::vector<Stmt>&)> const& cb) {
+    walkStmtTargetEmbeddedStmts(s, cb);
+    if (!s.augRhsHoisted.empty()) cb(s.augRhsHoisted);
+    if (!s.assertMsgHoisted.empty()) cb(s.assertMsgHoisted);
+    if (!s.raiseFromHoisted.empty()) cb(s.raiseFromHoisted);
+    if (!s.whileCondHoisted.empty()) cb(s.whileCondHoisted);
+    for (auto& target : s.delTargetHoisted) if (!target.empty()) cb(target);
+
+    forEachMutableExprOfStmt(s, [&](ExprPtr& expr) {
+        forEachMutableSubExpr(expr, [&](Expr& sub) {
+            if (sub.kind != ExprKind::ListComp && sub.kind != ExprKind::SetComp &&
+                sub.kind != ExprKind::DictComp) return;
+            for (auto& clause : sub.compClauses) {
+                if (!clause.iterHoisted.empty()) cb(clause.iterHoisted);
+                for (auto& condition : clause.condHoisted)
+                    if (!condition.empty()) cb(condition);
+                for (auto& target : clause.nestedTargets)
+                    walkAssignTargetEmbeddedStmts(target, cb);
+            }
+            if (!sub.elementHoisted.empty()) cb(sub.elementHoisted);
+            if (!sub.dictValueHoisted.empty()) cb(sub.dictValueHoisted);
+        });
+    });
+}
+
+// Collects every `for`-target name bound by a comprehension's own clauses.
+// Each list/set/dict comprehension and generator expression owns these names
+// in its implicit scope; none are bindings of the surrounding Python function.
 void collectCompTargetNames(Expr const* e, std::function<void(std::string const&)> const& cb) {
     for (auto const& cl : e->compClauses) {
         for (auto const& nm : cl.targets) cb(nm);
@@ -945,7 +1832,77 @@ void collectCompTargetNames(Expr const* e, std::function<void(std::string const&
     }
 }
 
-// Walks every Name leaf (read-reference) inside an expression tree.
+// Visits only the immediate expression children of one AST node. Scope-aware
+// comprehension passes use this rather than forEachSubExpr so nested
+// comprehensions can switch to their own implicit scope at the right boundary.
+void forEachDirectExprChild(Expr const* e, std::function<void(Expr const*)> const& cb) {
+    if (!e) return;
+    switch (e->kind) {
+        case ExprKind::IntLit: case ExprKind::FloatLit: case ExprKind::ComplexLit:
+        case ExprKind::StrLit: case ExprKind::BytesLit: case ExprKind::BoolLit:
+        case ExprKind::NoneLit: case ExprKind::EllipsisLit: case ExprKind::StreamRef:
+        case ExprKind::Name:
+            return;
+        case ExprKind::Lambda:
+            for (auto const& param : e->lambdaParams) cb(param.defaultValue.get());
+            cb(e->lambdaBody.get());
+            return;
+        case ExprKind::ListLit: case ExprKind::TupleLit: case ExprKind::SetLit:
+            for (auto const& item : e->elements) cb(item.get());
+            return;
+        case ExprKind::DictLit:
+            for (auto const& key : e->keys) cb(key.get());
+            for (auto const& value : e->elements) cb(value.get());
+            return;
+        case ExprKind::Unary: case ExprKind::Group: case ExprKind::Attribute:
+        case ExprKind::Starred: case ExprKind::Yield:
+            cb(e->lhs.get());
+            return;
+        case ExprKind::Binary: case ExprKind::BoolOp:
+            cb(e->lhs.get()); cb(e->rhs.get());
+            return;
+        case ExprKind::Compare:
+            for (auto const& operand : e->compareOperands) cb(operand.get());
+            return;
+        case ExprKind::Call: case ExprKind::MethodCall:
+            cb(e->lhs.get());
+            for (auto const& arg : e->args) cb(arg.value.get());
+            return;
+        case ExprKind::Subscript:
+            cb(e->lhs.get());
+            if (e->isSlice) { cb(e->sliceStart.get()); cb(e->sliceStop.get()); cb(e->sliceStep.get()); }
+            else cb(e->rhs.get());
+            return;
+        case ExprKind::Slice:
+            cb(e->sliceStart.get()); cb(e->sliceStop.get()); cb(e->sliceStep.get());
+            return;
+        case ExprKind::FString:
+            for (auto const& part : e->fstringParts) {
+                if (part.isExpr) cb(part.expr.get());
+                cb(part.formatExpr.get());
+            }
+            return;
+        case ExprKind::Ternary:
+            cb(e->ternCond.get()); cb(e->lhs.get()); cb(e->rhs.get());
+            return;
+        case ExprKind::Walrus:
+            cb(e->rhs.get());
+            return;
+        case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
+            for (auto const& clause : e->compClauses) {
+                cb(clause.iter.get());
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, cb);
+                for (auto const& condition : clause.conditions) cb(condition.get());
+            }
+            cb(e->compElement.get()); cb(e->compDictValue.get());
+            return;
+    }
+}
+
+// Walks Name reads in the current lexical scope. A comprehension's leftmost
+// iterable is evaluated here; its targets and body are visited separately by
+// the scope-aware comprehension free-reference pass below.
 void walkExprNames(Expr const* e, std::function<void(std::string const&)> const& cb) {
     if (!e) return;
     switch (e->kind) {
@@ -991,8 +1948,16 @@ void walkExprNames(Expr const* e, std::function<void(std::string const&)> const&
             if (e->isSlice) { walkExprNames(e->sliceStart.get(), cb); walkExprNames(e->sliceStop.get(), cb); walkExprNames(e->sliceStep.get(), cb); }
             else walkExprNames(e->rhs.get(), cb);
             return;
+        case ExprKind::Slice:
+            walkExprNames(e->sliceStart.get(), cb);
+            walkExprNames(e->sliceStop.get(), cb);
+            walkExprNames(e->sliceStep.get(), cb);
+            return;
         case ExprKind::FString:
-            for (auto& p : e->fstringParts) if (p.isExpr) walkExprNames(p.expr.get(), cb);
+            for (auto& p : e->fstringParts) {
+                if (p.isExpr) walkExprNames(p.expr.get(), cb);
+                walkExprNames(p.formatExpr.get(), cb);
+            }
             return;
         case ExprKind::Ternary:
             walkExprNames(e->ternCond.get(), cb);
@@ -1005,18 +1970,12 @@ void walkExprNames(Expr const* e, std::function<void(std::string const&)> const&
             walkExprNames(e->rhs.get(), cb);
             return;
         case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
-            // The comprehension's own `for`-target names are registered as
-            // ordinary `scope->locals` entries (same bucket a plain `for`
-            // loop's target uses - see collectLocalsOne/walkWalrusTargets),
-            // so the normal `!scope->locals.count(nm)` free-variable check
-            // callers of walkExprNames already do is all that's needed here
-            // - no special-casing required, same as every other node kind.
-            for (auto const& cl : e->compClauses) {
-                walkExprNames(cl.iter.get(), cb);
-                for (auto const& cond : cl.conditions) walkExprNames(cond.get(), cb);
-            }
-            walkExprNames(e->compElement.get(), cb);
-            walkExprNames(e->compDictValue.get(), cb);
+            // Every comprehension kind evaluates only its outermost iterable
+            // in the current lexical scope. Targets, later iterables, filters,
+            // and result expressions are handled in that comprehension's own
+            // implicit scope by collectComprehensionFreeRefsInExpr.
+            if (!e->compClauses.empty())
+                walkExprNames(e->compClauses.front().iter.get(), cb);
             return;
         case ExprKind::Starred:
             walkExprNames(e->lhs.get(), cb);
@@ -1027,93 +1986,51 @@ void walkExprNames(Expr const* e, std::function<void(std::string const&)> const&
     }
 }
 
-// Walks every Walrus node in an expression tree (recursing into all
-// subexpressions, including each Walrus's own value, so e.g.
-// `(a := (b := 5))` registers both "a" and "b").
-void walkWalrusTargets(Expr const* e, std::function<void(std::string const&)> const& cb) {
+// Walks every Walrus node in an expression tree (including walruses nested
+// anywhere in a comprehension). Comprehension iteration targets are not
+// walrus bindings and are deliberately collected only into their own implicit
+// ScopeNode by collectCompTargetNames.
+void walkWalrusTargetsImpl(Expr const* e, std::function<void(std::string const&)> const& cb) {
     if (!e) return;
-    if (e->kind == ExprKind::Walrus) { cb(e->strVal); walkWalrusTargets(e->rhs.get(), cb); return; }
-    switch (e->kind) {
-        case ExprKind::IntLit: case ExprKind::FloatLit: case ExprKind::ComplexLit: case ExprKind::StrLit: case ExprKind::BytesLit:
-        case ExprKind::BoolLit: case ExprKind::NoneLit: case ExprKind::EllipsisLit: case ExprKind::StreamRef: case ExprKind::Name:
-        case ExprKind::Lambda: // see walkExprNames's comment above - never actually reached
-            return;
-        case ExprKind::ListLit: case ExprKind::TupleLit: case ExprKind::SetLit:
-            for (auto& el : e->elements) walkWalrusTargets(el.get(), cb);
-            return;
-        case ExprKind::DictLit:
-            for (auto& k : e->keys) walkWalrusTargets(k.get(), cb);
-            for (auto& v : e->elements) walkWalrusTargets(v.get(), cb);
-            return;
-        case ExprKind::Unary: case ExprKind::Group:
-            walkWalrusTargets(e->lhs.get(), cb);
-            return;
-        case ExprKind::Binary: case ExprKind::BoolOp:
-            walkWalrusTargets(e->lhs.get(), cb);
-            walkWalrusTargets(e->rhs.get(), cb);
-            return;
-        case ExprKind::Compare:
-            for (auto& o : e->compareOperands) walkWalrusTargets(o.get(), cb);
-            return;
-        case ExprKind::Call:
-            walkWalrusTargets(e->lhs.get(), cb);
-            for (auto& a : e->args) walkWalrusTargets(a.value.get(), cb);
-            return;
-        case ExprKind::MethodCall:
-            walkWalrusTargets(e->lhs.get(), cb);
-            for (auto& a : e->args) walkWalrusTargets(a.value.get(), cb);
-            return;
-        case ExprKind::Attribute:
-            walkWalrusTargets(e->lhs.get(), cb);
-            return;
-        case ExprKind::Subscript:
-            walkWalrusTargets(e->lhs.get(), cb);
-            if (e->isSlice) { walkWalrusTargets(e->sliceStart.get(), cb); walkWalrusTargets(e->sliceStop.get(), cb); walkWalrusTargets(e->sliceStep.get(), cb); }
-            else walkWalrusTargets(e->rhs.get(), cb);
-            return;
-        case ExprKind::FString:
-            for (auto& p : e->fstringParts) if (p.isExpr) walkWalrusTargets(p.expr.get(), cb);
-            return;
-        case ExprKind::Ternary:
-            walkWalrusTargets(e->ternCond.get(), cb);
-            walkWalrusTargets(e->lhs.get(), cb);
-            walkWalrusTargets(e->rhs.get(), cb);
-            return;
-        case ExprKind::Walrus: return; // handled above
-        case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
-            // A walrus inside a comprehension clause (`[y := x*2 for x in xs]`)
-            // binds in the nearest enclosing *function* scope per PEP 572 -
-            // exactly what registering it here (same as everywhere else)
-            // achieves, since this function's only job is to surface every
-            // Walrus target name so the caller can declare it as a local.
-            //
-            // The comprehension's own `for`-target names are ALSO surfaced
-            // here (via the same callback): this engine deliberately treats
-            // a comprehension's loop variable(s) exactly like a plain `for`
-            // loop's - leaking into the enclosing function scope rather
-            // than getting their own isolated scope - matching how `for`
-            // loops already behave here (and how real Python's `for`
-            // statement, as opposed to comprehensions, also leaks). This is
-            // a disclosed, deliberate simplification vs. CPython 3's true
-            // per-comprehension scope isolation; see the README's
-            // limitations list. collectCompTargetNames() reuses the same
-            // callback type so one caller (collectLocalsOne's noteW) picks
-            // up both kinds of implicitly-declared names in one pass.
-            collectCompTargetNames(e, cb);
-            for (auto const& cl : e->compClauses) {
-                walkWalrusTargets(cl.iter.get(), cb);
-                for (auto const& cond : cl.conditions) walkWalrusTargets(cond.get(), cb);
-            }
-            walkWalrusTargets(e->compElement.get(), cb);
-            walkWalrusTargets(e->compDictValue.get(), cb);
-            return;
-        case ExprKind::Starred:
-            walkWalrusTargets(e->lhs.get(), cb);
-            return;
-        case ExprKind::Yield:
-            walkWalrusTargets(e->lhs.get(), cb);
-            return;
+    if (e->kind == ExprKind::Walrus) {
+        cb(e->strVal);
+        walkWalrusTargetsImpl(e->rhs.get(), cb);
+        return;
     }
+    // Lambda bodies are a distinct function scope and lambdas have already
+    // been hoisted before this scope-analysis pass. Their defaults are
+    // visited through the corresponding synthetic function statement.
+    if (e->kind == ExprKind::Lambda) return;
+    forEachDirectExprChild(e, [&](Expr const* child) {
+        walkWalrusTargetsImpl(child, cb);
+    });
+}
+
+void walkWalrusTargets(Expr const* e, std::function<void(std::string const&)> const& cb) {
+    walkWalrusTargetsImpl(e, cb);
+}
+
+// Collects walrus writes made in the current lexical scope without crossing
+// an implicit comprehension boundary. Its body is analyzed separately, while
+// the outermost iterable remains part of this scope.
+void walkWalrusTargetsInCurrentScope(Expr const* e,
+                                    std::function<void(std::string const&)> const& cb) {
+    if (!e) return;
+    if (e->kind == ExprKind::Walrus) {
+        cb(e->strVal);
+        walkWalrusTargetsInCurrentScope(e->rhs.get(), cb);
+        return;
+    }
+    if (e->kind == ExprKind::Lambda) return;
+    if (e->kind == ExprKind::ListComp || e->kind == ExprKind::SetComp ||
+        e->kind == ExprKind::DictComp) {
+        if (!e->compClauses.empty())
+            walkWalrusTargetsInCurrentScope(e->compClauses.front().iter.get(), cb);
+        return;
+    }
+    forEachDirectExprChild(e, [&](Expr const* child) {
+        walkWalrusTargetsInCurrentScope(child, cb);
+    });
 }
 
 // Visits every Call node anywhere inside an expression tree (including calls
@@ -1158,8 +2075,16 @@ void forEachCall(Expr const* e, std::function<void(Expr const*)> const& visit) {
             if (e->isSlice) { forEachCall(e->sliceStart.get(), visit); forEachCall(e->sliceStop.get(), visit); forEachCall(e->sliceStep.get(), visit); }
             else forEachCall(e->rhs.get(), visit);
             return;
+        case ExprKind::Slice:
+            forEachCall(e->sliceStart.get(), visit);
+            forEachCall(e->sliceStop.get(), visit);
+            forEachCall(e->sliceStep.get(), visit);
+            return;
         case ExprKind::FString:
-            for (auto& p : e->fstringParts) if (p.isExpr) forEachCall(p.expr.get(), visit);
+            for (auto& p : e->fstringParts) {
+                if (p.isExpr) forEachCall(p.expr.get(), visit);
+                forEachCall(p.formatExpr.get(), visit);
+            }
             return;
         case ExprKind::Ternary:
             forEachCall(e->ternCond.get(), visit);
@@ -1172,6 +2097,7 @@ void forEachCall(Expr const* e, std::function<void(Expr const*)> const& visit) {
         case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
             for (auto const& cl : e->compClauses) {
                 forEachCall(cl.iter.get(), visit);
+                for (auto const& t : cl.nestedTargets) walkAssignTargetExprs(t, [&](Expr const* targetExpr) { forEachCall(targetExpr, visit); });
                 for (auto const& cond : cl.conditions) forEachCall(cond.get(), visit);
             }
             forEachCall(e->compElement.get(), visit);
@@ -1353,10 +2279,10 @@ Stmt cloneStmt(Stmt const& s);
 // Deep-clones an AssignTarget (needed anywhere a vector<AssignTarget> is
 // logically "copied" - e.g. cloneStmt/cloneExpr below, or reading a
 // Stmt's own s.nestedTargets into a throwaway synthetic wrapper
-// AssignTarget at an emit site - since AssignTarget now owns ExprPtr
-// subscript/attribute-target subexpressions (see its own doc comment in
-// ast.hpp), plain `operator=`/copy-construction is deleted (unique_ptr
-// members), so every such "copy" must go through here instead).
+// AssignTarget at an emit site - since AssignTarget owns ExprPtr target
+// subexpressions plus per-expression synthetic-statement slots (see its own
+// doc comment in ast.hpp), plain `operator=`/copy-construction is deleted
+// (unique_ptr/vector members), so every such "copy" must go through here.
 AssignTarget cloneAssignTarget(AssignTarget const& t) {
     AssignTarget c;
     c.isTuple = t.isTuple; c.isStarred = t.isStarred; c.name = t.name;
@@ -1364,8 +2290,20 @@ AssignTarget cloneAssignTarget(AssignTarget const& t) {
     c.isSubscript = t.isSubscript;
     c.subscriptContainer = cloneExpr(t.subscriptContainer.get());
     c.subscriptIndex = cloneExpr(t.subscriptIndex.get());
+    for (auto const& stmt : t.subscriptContainerHoisted) c.subscriptContainerHoisted.push_back(cloneStmt(stmt));
+    for (auto const& stmt : t.subscriptIndexHoisted) c.subscriptIndexHoisted.push_back(cloneStmt(stmt));
+    c.isSlice = t.isSlice;
+    c.sliceContainer = cloneExpr(t.sliceContainer.get());
+    c.sliceStart = cloneExpr(t.sliceStart.get());
+    c.sliceStop = cloneExpr(t.sliceStop.get());
+    c.sliceStep = cloneExpr(t.sliceStep.get());
+    for (auto const& stmt : t.sliceContainerHoisted) c.sliceContainerHoisted.push_back(cloneStmt(stmt));
+    for (auto const& stmt : t.sliceStartHoisted) c.sliceStartHoisted.push_back(cloneStmt(stmt));
+    for (auto const& stmt : t.sliceStopHoisted) c.sliceStopHoisted.push_back(cloneStmt(stmt));
+    for (auto const& stmt : t.sliceStepHoisted) c.sliceStepHoisted.push_back(cloneStmt(stmt));
     c.isAttribute = t.isAttribute;
     c.attrObject = cloneExpr(t.attrObject.get());
+    for (auto const& stmt : t.attrObjectHoisted) c.attrObjectHoisted.push_back(cloneStmt(stmt));
     c.attrName = t.attrName;
     return c;
 }
@@ -1398,9 +2336,11 @@ ExprPtr cloneExpr(Expr const* e) {
     c->sliceStop = cloneExpr(e->sliceStop.get());
     c->sliceStep = cloneExpr(e->sliceStep.get());
     c->isSlice = e->isSlice;
+    c->isTemplateString = e->isTemplateString;
     for (auto const& p : e->fstringParts) {
         FStringPart fp; fp.isExpr = p.isExpr; fp.literal = p.literal;
         fp.expr = cloneExpr(p.expr.get()); fp.conv = p.conv; fp.formatSpec = p.formatSpec;
+        fp.formatExpr = cloneExpr(p.formatExpr.get()); fp.expressionText = p.expressionText;
         fp.isDebug = p.isDebug; fp.debugText = p.debugText; fp.line = p.line; fp.col = p.col;
         c->fstringParts.push_back(std::move(fp));
     }
@@ -1422,7 +2362,7 @@ ExprPtr cloneExpr(Expr const* e) {
     for (auto const& st : e->elementHoisted) c->elementHoisted.push_back(cloneStmt(st));
     for (auto const& st : e->dictValueHoisted) c->dictValueHoisted.push_back(cloneStmt(st));
     c->isGenExp = e->isGenExp;
-    for (auto const& lp : e->lambdaParams) { Param np; np.name = lp.name; np.defaultValue = cloneExpr(lp.defaultValue.get()); np.line = lp.line; np.posOnly = lp.posOnly; np.kwOnly = lp.kwOnly; c->lambdaParams.push_back(std::move(np)); }
+    for (auto const& lp : e->lambdaParams) { Param np; np.name = lp.name; np.defaultValue = cloneExpr(lp.defaultValue.get()); np.annotationSource = lp.annotationSource; np.line = lp.line; np.posOnly = lp.posOnly; np.kwOnly = lp.kwOnly; c->lambdaParams.push_back(std::move(np)); }
     c->lambdaStarArgsName = e->lambdaStarArgsName;
     c->lambdaStarKwargsName = e->lambdaStarKwargsName;
     c->lambdaBody = cloneExpr(e->lambdaBody.get());
@@ -1434,7 +2374,7 @@ ExprPtr cloneExpr(Expr const* e) {
 // alternative).
 Stmt cloneStmt(Stmt const& s) {
     Stmt c;
-    c.kind = s.kind; c.line = s.line;
+    c.kind = s.kind; c.line = s.line; c.col = s.col;
     for (auto const& a : s.args) c.args.push_back(cloneExpr(a.get()));
     for (auto const& k : s.kwargs) { KeywordArg nk; nk.name = k.name; nk.value = cloneExpr(k.value.get()); nk.line = k.line; nk.col = k.col; c.kwargs.push_back(std::move(nk)); }
     c.name = s.name;
@@ -1442,22 +2382,36 @@ Stmt cloneStmt(Stmt const& s) {
     c.nestedTargets = cloneAssignTargets(s.nestedTargets);
     c.subscriptTargetContainer = cloneExpr(s.subscriptTargetContainer.get());
     c.subscriptTargetIndex = cloneExpr(s.subscriptTargetIndex.get());
+    for (auto const& st : s.subscriptTargetContainerHoisted) c.subscriptTargetContainerHoisted.push_back(cloneStmt(st));
+    for (auto const& st : s.subscriptTargetIndexHoisted) c.subscriptTargetIndexHoisted.push_back(cloneStmt(st));
     c.sliceTargetContainer = cloneExpr(s.sliceTargetContainer.get());
     c.sliceTargetStart = cloneExpr(s.sliceTargetStart.get());
     c.sliceTargetStop = cloneExpr(s.sliceTargetStop.get());
     c.sliceTargetStep = cloneExpr(s.sliceTargetStep.get());
+    for (auto const& st : s.sliceTargetContainerHoisted) c.sliceTargetContainerHoisted.push_back(cloneStmt(st));
+    for (auto const& st : s.sliceTargetStartHoisted) c.sliceTargetStartHoisted.push_back(cloneStmt(st));
+    for (auto const& st : s.sliceTargetStopHoisted) c.sliceTargetStopHoisted.push_back(cloneStmt(st));
+    for (auto const& st : s.sliceTargetStepHoisted) c.sliceTargetStepHoisted.push_back(cloneStmt(st));
     c.attrTargetObject = cloneExpr(s.attrTargetObject.get());
+    for (auto const& st : s.attrTargetObjectHoisted) c.attrTargetObjectHoisted.push_back(cloneStmt(st));
     c.attrTargetName = s.attrTargetName;
     for (auto const& ct : s.chainedTargets) {
         Stmt::ChainedTarget nct;
         nct.name = ct.name;
         nct.subscriptContainer = cloneExpr(ct.subscriptContainer.get());
         nct.subscriptIndex = cloneExpr(ct.subscriptIndex.get());
+        for (auto const& st : ct.subscriptContainerHoisted) nct.subscriptContainerHoisted.push_back(cloneStmt(st));
+        for (auto const& st : ct.subscriptIndexHoisted) nct.subscriptIndexHoisted.push_back(cloneStmt(st));
         nct.sliceContainer = cloneExpr(ct.sliceContainer.get());
         nct.sliceStart = cloneExpr(ct.sliceStart.get());
         nct.sliceStop = cloneExpr(ct.sliceStop.get());
         nct.sliceStep = cloneExpr(ct.sliceStep.get());
+        for (auto const& st : ct.sliceContainerHoisted) nct.sliceContainerHoisted.push_back(cloneStmt(st));
+        for (auto const& st : ct.sliceStartHoisted) nct.sliceStartHoisted.push_back(cloneStmt(st));
+        for (auto const& st : ct.sliceStopHoisted) nct.sliceStopHoisted.push_back(cloneStmt(st));
+        for (auto const& st : ct.sliceStepHoisted) nct.sliceStepHoisted.push_back(cloneStmt(st));
         nct.attrObject = cloneExpr(ct.attrObject.get());
+        for (auto const& st : ct.attrObjectHoisted) nct.attrObjectHoisted.push_back(cloneStmt(st));
         nct.attrName = ct.attrName;
         nct.isSlice = ct.isSlice; nct.isSubscript = ct.isSubscript; nct.isAttr = ct.isAttr;
         nct.isNestedUnpack = ct.isNestedUnpack;
@@ -1465,31 +2419,44 @@ Stmt cloneStmt(Stmt const& s) {
         c.chainedTargets.push_back(std::move(nct));
     }
     c.typeHint = s.typeHint;
+    c.annotationSource = s.annotationSource;
+    c.returnAnnotationSource = s.returnAnnotationSource;
+    c.typeAliasExpressionSource = s.typeAliasExpressionSource;
+    c.typeParams = s.typeParams;
     c.augOp = s.augOp;
     c.value = cloneExpr(s.value.get());
+    for (auto const& st : s.augRhsHoisted) c.augRhsHoisted.push_back(cloneStmt(st));
     c.cond = cloneExpr(s.cond.get());
+    for (auto const& st : s.whileCondHoisted) c.whileCondHoisted.push_back(cloneStmt(st));
     for (auto const& st : s.thenBody) c.thenBody.push_back(cloneStmt(st));
     for (auto const& st : s.elseBody) c.elseBody.push_back(cloneStmt(st));
     c.hasElse = s.hasElse;
     c.forTargets = s.forTargets;
     c.forNestedTargets = cloneAssignTargets(s.forNestedTargets);
     c.forIter = cloneExpr(s.forIter.get());
-    for (auto const& pm : s.params) { Param np; np.name = pm.name; np.defaultValue = cloneExpr(pm.defaultValue.get()); np.line = pm.line; np.posOnly = pm.posOnly; np.kwOnly = pm.kwOnly; c.params.push_back(std::move(np)); }
+    for (auto const& pm : s.params) { Param np; np.name = pm.name; np.defaultValue = cloneExpr(pm.defaultValue.get()); np.annotationSource = pm.annotationSource; np.line = pm.line; np.posOnly = pm.posOnly; np.kwOnly = pm.kwOnly; c.params.push_back(std::move(np)); }
     c.starArgsName = s.starArgsName;
     c.starKwargsName = s.starKwargsName;
     c.isLambdaSynthetic = s.isLambdaSynthetic;
     for (auto const& d : s.decorators) c.decorators.push_back(cloneExpr(d.get()));
     c.exprStmtValue = cloneExpr(s.exprStmtValue.get());
     c.assertMsg = cloneExpr(s.assertMsg.get());
+    for (auto const& st : s.assertMsgHoisted) c.assertMsgHoisted.push_back(cloneStmt(st));
     for (auto const& t : s.delTargets) c.delTargets.push_back(cloneExpr(t.get()));
+    for (auto const& stmts : s.delTargetHoisted) {
+        std::vector<Stmt> cloned;
+        for (auto const& st : stmts) cloned.push_back(cloneStmt(st));
+        c.delTargetHoisted.push_back(std::move(cloned));
+    }
     for (auto const& cl : s.exceptClauses) {
-        ExceptClause ncl; ncl.types = cl.types; ncl.bindName = cl.bindName; ncl.line = cl.line;
+        ExceptClause ncl; ncl.types = cl.types; ncl.bindName = cl.bindName; ncl.line = cl.line; ncl.col = cl.col;
         for (auto const& st : cl.body) ncl.body.push_back(cloneStmt(st));
         c.exceptClauses.push_back(std::move(ncl));
     }
     for (auto const& st : s.finallyBody) c.finallyBody.push_back(cloneStmt(st));
     c.hasFinally = s.hasFinally;
     c.raiseFromValue = cloneExpr(s.raiseFromValue.get());
+    for (auto const& st : s.raiseFromHoisted) c.raiseFromHoisted.push_back(cloneStmt(st));
     c.baseClassNames = s.baseClassNames;
     for (auto const& st : s.classBody) c.classBody.push_back(cloneStmt(st));
     c.isLoweredMethod = s.isLoweredMethod;
@@ -1501,6 +2468,10 @@ Stmt cloneStmt(Stmt const& s) {
     c.classMethodNames = s.classMethodNames;
     c.propertyNames = s.propertyNames;
     c.propertySetterNames = s.propertySetterNames;
+    c.classAttrNames = s.classAttrNames;
+    for (auto const& value : s.classAttrValues) c.classAttrValues.push_back(cloneExpr(value.get()));
+    c.classAttrIsGlobal = s.classAttrIsGlobal;
+    c.classGlobalNames = s.classGlobalNames;
     c.importModules = s.importModules;
     c.importNames = s.importNames;
     c.importIsStar = s.importIsStar;
@@ -1590,9 +2561,21 @@ public:
     bool looksLikeExceptionBaseName(std::string const& nm) const;
     bool isRaisableName(std::string const& nm) const;
     void lowerImports(Program& prog, std::string const& sourcePath, std::vector<std::string> const& extraSearchPaths);
+    void lowerCtypes(Program& prog);
     void lowerWithAndMatch(Program& prog);
 
 private:
+    // Context-sensitive validation over parsed statement trees. Loop
+    // targets are active only in loop bodies, not their `else` suites; a
+    // function or class suite starts a fresh control-flow context.
+    void validateLoopControl(std::vector<Stmt> const& stmts, int loopDepth);
+    void validateReturnPlacement(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags);
+    void validateAsyncPlacement(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags);
+    // `global`/`nonlocal` are compile-time scope declarations: validate
+    // placement, declaration conflicts, source-order restrictions, and
+    // nonlocal binding resolution before imports/classes are lowered away.
+    void validateScopeDeclarations(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags);
+
     // ---- `with`/`match` lowering (see lowerWithAndMatch's doc comment) --
     std::vector<Stmt> lowerWithAndMatchStmts(std::vector<Stmt>& stmts);
     std::vector<Stmt> lowerOneWith(Stmt& s);
@@ -1632,13 +2615,17 @@ private:
     DiagnosticEngine& diags_;
     std::vector<std::unique_ptr<ScopeNode>> scopes_;
     ScopeNode* root_ = nullptr;
+    std::unordered_map<Expr const*, ScopeNode*> genExpScopes_;
+    std::unordered_map<Expr const*, ScopeNode*> compScopes_;
     std::ostringstream protos_;
     std::ostringstream defs_;
     int tmpCounter_ = 0;
     int loopDepth_ = 0;
     bool fastMode_ = false;          // currently emitting a fn_name_fast specialized body?
-    bool rawIntMode_ = false;        // experimental tier, intentionally disabled by computeFastPaths
+    bool rawIntMode_ = false;        // emitting the guarded native-int overload
+    bool rawIntCtypesKernel_ = false; // overflow proof for the recognized FFI accumulation kernel
     ScopeNode* rawIntTarget_ = nullptr;
+    std::unordered_map<std::string, std::string> rawIntFFIFunctionParams_;
     SKind fastReturnKind_ = SKind::Dynamic;
     // Currently emitting the body of a generator function (one containing
     // a `yield`/`yield from` statement somewhere - see ScopeNode::
@@ -1652,6 +2639,11 @@ private:
     // circuits by returning the materialized iterator immediately instead
     // of a plain value.
     bool inGeneratorBody_ = false;
+    // Currently emitting an async-generator coroutine body. This is distinct
+    // from a normal async coroutine because `yield` suspends and produces an
+    // item, while a bare `return` terminates the async iterator with
+    // StopAsyncIteration rather than returning a coroutine result.
+    bool inAsyncGeneratorBody_ = false;
     // Currently emitting the body of a real `async def` function (see
     // ScopeNode::isAsync and emitFunctionBody's async-handling block,
     // which mirrors the generator block just above it) - the C++ code
@@ -1673,6 +2665,23 @@ private:
     // is implemented: the else-block runs only if the flag is still true
     // after the loop, i.e. the loop ran to completion without a `break`.
     std::vector<std::optional<std::string>> loopElseFlags_;
+
+    // A `try/finally` frame lowers source-level control transfers through a
+    // generated epilogue rather than a C++ destructor. This keeps `break`,
+    // `continue`, and `return` in the `finally` suite in the lexical loop or
+    // function context where Python defines them, while still running the
+    // suite for normal completion and escaping exceptions.
+    struct FinallyFrame {
+        ScopeNode* scope = nullptr;
+        int loopDepth = 0;
+        std::string flowVar;
+        std::string targetDepthVar;
+        std::string returnValueVar;
+        std::string returnHasValueVar;
+        std::string pendingExceptionVar;
+        std::string exitLabel;
+    };
+    std::vector<FinallyFrame> activeFinallyFrames_;
 
     // ---- `class` support (see lowerClasses) ----------------------------
     // Every class name seen by lowerClasses, so Name-callee call sites
@@ -1769,6 +2778,12 @@ private:
     std::vector<std::string> importSearchDirs_;       // entry file's directory + every `-I` dir, built once in lowerImports
     std::vector<std::string> pythonSysPath_;           // lazily discovered via `python3`/`python` on PATH
     bool pythonSysPathChecked_ = false;
+    bool ctypesShimRequested_ = false;
+    std::unordered_map<std::string, std::string> ctypesLibraries_; // Python library variable -> literal path
+    std::unordered_map<std::string, int> ctypesLibraryLines_; // initialization line for ordering checks
+    std::unordered_set<std::string> ctypesLoaderNames_; // CDLL/WinDLL plus unambiguous imported aliases
+    std::unordered_map<std::string, CtypesValueType> ctypesTypeAliases_; // c_int/c_double/c_bool/c_char_p plus unambiguous aliases
+    std::unordered_map<std::string, CtypesFunctionSpec> ctypesFunctions_; // library variable + symbol -> frozen signature
     std::unordered_map<std::string, ModuleInfo> moduleCache_;        // resolved absolute path -> info (dedup + cycle support)
     std::vector<std::string> moduleResolutionStack_;                  // absolute paths currently being resolved (cycle detection)
     std::unordered_map<std::string, std::string> topLevelOwner_;      // top-level symbol name -> human-readable "defined by ..." (collision diagnostics)
@@ -1799,6 +2814,236 @@ private:
         scopes_.push_back(std::move(node));
         if (parent) parent->children.push_back(p);
         return p;
+    }
+
+    // Create implicit comprehension scopes before local and free-variable
+    // collection. The first iterable is evaluated in the lexical parent;
+    // targets, later iterables, filters, and results belong to the new scope.
+    // Generator expressions use the same boundary, with their body deferred.
+    void prepareComprehensionScopesInExpr(ScopeNode* lexicalScope, Expr const* expr) {
+        if (!expr) return;
+        bool const isComp = expr->kind == ExprKind::ListComp ||
+                            expr->kind == ExprKind::SetComp ||
+                            expr->kind == ExprKind::DictComp;
+        if (isComp && expr->isGenExp) {
+            ScopeNode* genScope = nullptr;
+            auto found = genExpScopes_.find(expr);
+            if (found != genExpScopes_.end()) {
+                genScope = found->second;
+            } else {
+                genScope = newScope(nullptr, lexicalScope, "<genexpr>");
+                genScope->isComprehensionScope = true;
+                genExpScopes_.emplace(expr, genScope);
+                collectCompTargetNames(expr, [&](std::string const& name) {
+                    genScope->locals.insert(name);
+                    genScope->kinds[name] = SKind::Dynamic;
+                });
+            }
+            if (expr->compClauses.empty()) return;
+            prepareComprehensionScopesInExpr(lexicalScope, expr->compClauses.front().iter.get());
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) prepareComprehensionScopesInExpr(genScope, clause.iter.get());
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                        prepareComprehensionScopesInExpr(genScope, targetExpr);
+                    });
+                for (auto const& condition : clause.conditions)
+                    prepareComprehensionScopesInExpr(genScope, condition.get());
+            }
+            prepareComprehensionScopesInExpr(genScope, expr->compElement.get());
+            prepareComprehensionScopesInExpr(genScope, expr->compDictValue.get());
+            return;
+        }
+        if (isComp) {
+            ScopeNode* compScope = nullptr;
+            auto found = compScopes_.find(expr);
+            if (found != compScopes_.end()) {
+                compScope = found->second;
+            } else {
+                std::string const scopeName = expr->kind == ExprKind::ListComp ? "<listcomp>" :
+                                              expr->kind == ExprKind::SetComp ? "<setcomp>" : "<dictcomp>";
+                compScope = newScope(nullptr, lexicalScope, scopeName);
+                compScope->isComprehensionScope = true;
+                compScopes_.emplace(expr, compScope);
+                collectCompTargetNames(expr, [&](std::string const& name) {
+                    compScope->locals.insert(name);
+                    compScope->kinds[name] = SKind::Dynamic;
+                });
+            }
+            if (expr->compClauses.empty()) return;
+            prepareComprehensionScopesInExpr(lexicalScope, expr->compClauses.front().iter.get());
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) prepareComprehensionScopesInExpr(compScope, clause.iter.get());
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                        prepareComprehensionScopesInExpr(compScope, targetExpr);
+                    });
+                for (auto const& condition : clause.conditions)
+                    prepareComprehensionScopesInExpr(compScope, condition.get());
+            }
+            prepareComprehensionScopesInExpr(compScope, expr->compElement.get());
+            prepareComprehensionScopesInExpr(compScope, expr->compDictValue.get());
+            return;
+        }
+        forEachDirectExprChild(expr, [&](Expr const* child) {
+            prepareComprehensionScopesInExpr(lexicalScope, child);
+        });
+    }
+
+    void forEachScopedHoistsInExpr(
+            ScopeNode* lexicalScope, Expr const* expr,
+            std::function<void(ScopeNode*, std::vector<Stmt> const&)> const& cb) {
+        if (!expr) return;
+        if ((expr->kind == ExprKind::ListComp || expr->kind == ExprKind::SetComp ||
+             expr->kind == ExprKind::DictComp) && expr->isGenExp) {
+            auto found = genExpScopes_.find(expr);
+            if (found == genExpScopes_.end() || expr->compClauses.empty()) return;
+            ScopeNode* genScope = found->second;
+            auto emit = [&](ScopeNode* targetScope, std::vector<Stmt> const& hoisted) {
+                if (!hoisted.empty()) cb(targetScope, hoisted);
+            };
+            emit(lexicalScope, expr->compClauses.front().iterHoisted);
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) emit(genScope, clause.iterHoisted);
+                for (auto const& condition : clause.condHoisted) emit(genScope, condition);
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetEmbeddedStmts(target, [&](std::vector<Stmt> const& hoisted) {
+                        emit(genScope, hoisted);
+                    });
+            }
+            emit(genScope, expr->elementHoisted);
+            emit(genScope, expr->dictValueHoisted);
+
+            forEachScopedHoistsInExpr(lexicalScope, expr->compClauses.front().iter.get(), cb);
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) forEachScopedHoistsInExpr(genScope, clause.iter.get(), cb);
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                        forEachScopedHoistsInExpr(genScope, targetExpr, cb);
+                    });
+                for (auto const& condition : clause.conditions)
+                    forEachScopedHoistsInExpr(genScope, condition.get(), cb);
+            }
+            forEachScopedHoistsInExpr(genScope, expr->compElement.get(), cb);
+            forEachScopedHoistsInExpr(genScope, expr->compDictValue.get(), cb);
+            return;
+        }
+        if ((expr->kind == ExprKind::ListComp || expr->kind == ExprKind::SetComp ||
+             expr->kind == ExprKind::DictComp) && !expr->isGenExp) {
+            auto found = compScopes_.find(expr);
+            if (found == compScopes_.end() || expr->compClauses.empty()) return;
+            ScopeNode* compScope = found->second;
+            auto emit = [&](ScopeNode* targetScope, std::vector<Stmt> const& hoisted) {
+                if (!hoisted.empty()) cb(targetScope, hoisted);
+            };
+            emit(lexicalScope, expr->compClauses.front().iterHoisted);
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) emit(compScope, clause.iterHoisted);
+                for (auto const& condition : clause.condHoisted)
+                    emit(compScope, condition);
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetEmbeddedStmts(target, [&](std::vector<Stmt> const& hoisted) {
+                        emit(compScope, hoisted);
+                    });
+            }
+            emit(compScope, expr->elementHoisted);
+            emit(compScope, expr->dictValueHoisted);
+
+            forEachScopedHoistsInExpr(lexicalScope, expr->compClauses.front().iter.get(), cb);
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) forEachScopedHoistsInExpr(compScope, clause.iter.get(), cb);
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                        forEachScopedHoistsInExpr(compScope, targetExpr, cb);
+                    });
+                for (auto const& condition : clause.conditions)
+                    forEachScopedHoistsInExpr(compScope, condition.get(), cb);
+            }
+            forEachScopedHoistsInExpr(compScope, expr->compElement.get(), cb);
+            forEachScopedHoistsInExpr(compScope, expr->compDictValue.get(), cb);
+            return;
+        }
+        forEachDirectExprChild(expr, [&](Expr const* child) {
+            forEachScopedHoistsInExpr(lexicalScope, child, cb);
+        });
+    }
+
+    void forEachScopedEmbeddedHoistedStmts(
+            ScopeNode* lexicalScope, Stmt const& stmt,
+            std::function<void(ScopeNode*, std::vector<Stmt> const&)> const& cb) {
+        auto emit = [&](std::vector<Stmt> const& hoisted) {
+            if (!hoisted.empty()) cb(lexicalScope, hoisted);
+        };
+        walkStmtTargetEmbeddedStmts(stmt, emit);
+        emit(stmt.augRhsHoisted);
+        emit(stmt.assertMsgHoisted);
+        emit(stmt.raiseFromHoisted);
+        emit(stmt.whileCondHoisted);
+        for (auto const& target : stmt.delTargetHoisted) emit(target);
+        forEachExprOfStmt(stmt, [&](Expr const* expr) {
+            forEachScopedHoistsInExpr(lexicalScope, expr, cb);
+        });
+    }
+
+    // Populate implicit comprehension scopes' free-variable sets. The
+    // first iterable is analyzed in its lexical parent; every target, later
+    // iterable, filter, and result expression is analyzed in the associated
+    // comprehension scope. This also routes nested comprehensions to their
+    // own scopes, including one nested inside a lazy generator expression.
+    void collectComprehensionFreeRefsInExpr(ScopeNode* lexicalScope, Expr const* expr) {
+        if (!expr) return;
+        bool const isComp = expr->kind == ExprKind::ListComp ||
+                            expr->kind == ExprKind::SetComp ||
+                            expr->kind == ExprKind::DictComp;
+        if (isComp) {
+            ScopeNode* compScope = nullptr;
+            if (expr->isGenExp) {
+                auto found = genExpScopes_.find(expr);
+                if (found == genExpScopes_.end()) return;
+                compScope = found->second;
+            } else {
+                auto found = compScopes_.find(expr);
+                if (found == compScopes_.end()) return;
+                compScope = found->second;
+            }
+            if (expr->compClauses.empty()) return;
+            collectComprehensionFreeRefsInExpr(lexicalScope, expr->compClauses.front().iter.get());
+            auto noteDeferred = [&](Expr const* deferred) {
+                walkExprNames(deferred, [&](std::string const& name) {
+                    if (!compScope->locals.count(name) && !kBuiltins.count(name))
+                        compScope->freeVars.insert(name);
+                });
+                // A walrus is a write through this synthetic scope to the
+                // nearest real function/module scope, even when it shadows a
+                // builtin name there. Keep that cell/reference live for a
+                // generator that may be resumed after its creator returns.
+                walkWalrusTargetsInCurrentScope(deferred, [&](std::string const& name) {
+                    if (!compScope->locals.count(name))
+                        compScope->freeVars.insert(name);
+                });
+                collectComprehensionFreeRefsInExpr(compScope, deferred);
+            };
+            for (std::size_t i = 0; i < expr->compClauses.size(); ++i) {
+                CompClause const& clause = expr->compClauses[i];
+                if (i != 0) noteDeferred(clause.iter.get());
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, noteDeferred);
+                for (auto const& condition : clause.conditions)
+                    noteDeferred(condition.get());
+            }
+            noteDeferred(expr->compElement.get());
+            noteDeferred(expr->compDictValue.get());
+            return;
+        }
+        forEachDirectExprChild(expr, [&](Expr const* child) {
+            collectComprehensionFreeRefsInExpr(lexicalScope, child);
+        });
     }
 
     // `global`/`nonlocal` apply to a name for the WHOLE enclosing function
@@ -1834,35 +3079,50 @@ private:
         }
     }
 
-    // True if any statement directly in `stmts` (recursing into if/for/
-    // while/try blocks, but NOT into a further-nested def - exactly the
-    // same "which scope does this belong to" boundary collectGlobalNonlocalDecls
-    // uses above) is a bare `yield`/`yield from` expression-statement -
-    // i.e. the one supported generator shape (see ExprKind::Yield's
-    // comment). A `yield` used anywhere else (nested inside some other
-    // expression, e.g. `x = yield val`) is deliberately NOT detected here
-    // - such a function is therefore NOT marked as a generator, so its
-    // `yield` reaches the generic, always-safe emitExpr diagnostic instead
-    // of being silently mishandled (see emitExpr's own Yield case).
+    // True if any expression in this code block contains `yield`,
+    // including nested expression positions. Recurse through suites that
+    // execute in the same function, but never into a nested function or
+    // class body; function defaults/decorators remain attached expressions
+    // and are therefore examined in the scope where they execute.
     static bool stmtsContainYieldStmt(std::vector<Stmt> const& stmts) {
         for (auto const& s : stmts) {
+            bool found = false;
+            auto inspect = [&](Expr const* expr) { if (!found && exprContainsYield(expr)) found = true; };
+            forEachExprOfStmt(s, inspect);
+            inspect(s.raiseFromValue.get());
+            inspect(s.matchSubject.get());
+            for (auto const& clause : s.matchCases) inspect(clause.guard.get());
+            if (found) return true;
+            bool embeddedYield = false;
+            forEachEmbeddedHoistedStmts(s, [&](std::vector<Stmt> const& embedded) {
+                if (!embeddedYield && stmtsContainYieldStmt(embedded)) embeddedYield = true;
+            });
+            if (embeddedYield) return true;
+
             switch (s.kind) {
-                case StmtKind::ExprStmt:
-                    if (s.exprStmtValue && s.exprStmtValue->kind == ExprKind::Yield) return true;
-                    break;
-                case StmtKind::If:
+                case StmtKind::If: case StmtKind::For:
                     if (stmtsContainYieldStmt(s.thenBody) || stmtsContainYieldStmt(s.elseBody)) return true;
                     break;
-                case StmtKind::For: case StmtKind::While:
+                case StmtKind::While:
                     if (stmtsContainYieldStmt(s.thenBody) || stmtsContainYieldStmt(s.elseBody)) return true;
                     break;
                 case StmtKind::Try:
                     if (stmtsContainYieldStmt(s.thenBody)) return true;
-                    for (auto const& cl : s.exceptClauses) if (stmtsContainYieldStmt(cl.body)) return true;
+                    for (auto const& clause : s.exceptClauses)
+                        if (stmtsContainYieldStmt(clause.body)) return true;
                     if (stmtsContainYieldStmt(s.elseBody) || stmtsContainYieldStmt(s.finallyBody)) return true;
                     break;
+                case StmtKind::With:
+                    if (stmtsContainYieldStmt(s.thenBody)) return true;
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : s.matchCases)
+                        if (stmtsContainYieldStmt(clause.body)) return true;
+                    break;
+                case StmtKind::FunctionDef: case StmtKind::ClassDef:
+                    break;
                 default:
-                    break; // FunctionDef (and everything else): no effect on this scope
+                    break;
             }
         }
         return false;
@@ -1877,25 +3137,30 @@ private:
         for (auto const& s : stmts) collectLocalsOne(scope, s, direct);
     }
     void collectLocalsOne(ScopeNode* scope, Stmt const& s, bool direct = true) {
-        // A lambda nested inside a comprehension anywhere in this
-        // statement's expressions was hoisted (see hoistLambdasInExpr) into
-        // a synthetic `def` living in a CompClause/Expr hoisted-statement
-        // slot, not an ordinary sibling of `s` - so the normal per-
-        // statement switch below would never see it. Feed each such
-        // hoisted list through this same pass (same scope - a
-        // comprehension never introduces its own Python scope in this
-        // engine, matching its existing disclosed "loop variable leaks
-        // into the enclosing scope" narrowing) so its synthetic function
-        // name becomes a real local and gets its own child ScopeNode, same
-        // as any other nested `def`.
-        forEachComprehensionHoisted(s, [&](std::vector<Stmt> const& hoisted) { collectLocals(scope, hoisted, false); });
-        // Any walrus (`name := value`) anywhere in an expression attached to
-        // this statement introduces `name` as a local of the *current*
-        // function/top-level scope (never a nested one), exactly like a
-        // plain assignment would - this runs regardless of which switch arm
-        // below fires, since walrus can appear inside conditions, call
-        // arguments, print() args, etc., not just plain assignment values.
-        auto noteW = [&](Expr const* e) { walkWalrusTargets(e, [&](std::string const& nm) { scope->locals.insert(nm); }); };
+        // All comprehension scopes and nested comprehension scopes must
+        // exist before hoisted lambda-defs are assigned to their lexical
+        // owner. A lambda in the leftmost iterable belongs to `scope`; lambdas
+        // in filters, later clauses, and results belong to the comp scope.
+        forEachExprOfStmt(s, [&](Expr const* expr) { prepareComprehensionScopesInExpr(scope, expr); });
+        // Comprehension-positioned lambda-defs live in AST hoist slots, not
+        // as ordinary statement siblings. Route them through local/scope
+        // collection at each point's true lexical scope, including the
+        // implicit scopes of eager comprehensions and genexp bodies.
+        forEachScopedEmbeddedHoistedStmts(scope, s,
+            [&](ScopeNode* hoistScope, std::vector<Stmt> const& hoisted) {
+                collectLocals(hoistScope, hoisted, false);
+            });
+        // Any walrus (`name := value`) in a comprehension expression binds
+        // in the nearest real function/module scope, not in the implicit
+        // comprehension scope. Walk outward through synthetic scopes first.
+        auto noteW = [&](Expr const* e) {
+            walkWalrusTargets(e, [&](std::string const& nm) {
+                ScopeNode* walrusScope = scope;
+                while (walrusScope && walrusScope->isComprehensionScope) walrusScope = walrusScope->parent;
+                if (walrusScope && !walrusScope->globalDecls.count(nm) && !walrusScope->nonlocalDecls.count(nm))
+                    walrusScope->locals.insert(nm);
+            });
+        };
         // An assignment target declared `global`/`nonlocal` in this scope
         // must NOT become a fresh local here - excluding it from `locals`
         // is the entire mechanism: reads/writes of the plain C++ `v_name`
@@ -1906,12 +3171,16 @@ private:
         auto declaredElsewhere = [&](std::string const& nm) { return scope->globalDecls.count(nm) || scope->nonlocalDecls.count(nm); };
         switch (s.kind) {
             case StmtKind::Assign:
-                if (!s.nestedTargets.empty()) for (auto& t : s.nestedTargets) walkAssignTargetNames(t, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->locals.insert(nm); });
+                if (!s.nestedTargets.empty()) for (auto& t : s.nestedTargets) {
+                    walkAssignTargetNames(t, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->locals.insert(nm); });
+                    walkAssignTargetExprs(t, [&](Expr const* e) { noteW(e); });
+                }
                 else if (!s.targets.empty()) for (auto& t : s.targets) { if (!declaredElsewhere(t)) scope->locals.insert(t); }
                 else if (!s.name.empty()) { if (!declaredElsewhere(s.name)) scope->locals.insert(s.name); }
                 noteW(s.value.get());
                 if (s.subscriptTargetContainer) { noteW(s.subscriptTargetContainer.get()); noteW(s.subscriptTargetIndex.get()); }
                 if (s.sliceTargetContainer) { noteW(s.sliceTargetContainer.get()); noteW(s.sliceTargetStart.get()); noteW(s.sliceTargetStop.get()); noteW(s.sliceTargetStep.get()); }
+                if (s.attrTargetObject) noteW(s.attrTargetObject.get());
                 for (auto const& ct : s.chainedTargets) {
                     if (!ct.name.empty() && !declaredElsewhere(ct.name)) scope->locals.insert(ct.name);
                     // A tuple/list-unpack target appearing as a (non-final)
@@ -1921,9 +3190,13 @@ private:
                     // must be walked the same way `s.nestedTargets` is just
                     // above (see walkAssignTargetNames's own recursive
                     // handling of nested tuples/stars within one target).
-                    if (ct.isNestedUnpack) walkAssignTargetNames(ct.nestedUnpack, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->locals.insert(nm); });
+                    if (ct.isNestedUnpack) {
+                        walkAssignTargetNames(ct.nestedUnpack, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->locals.insert(nm); });
+                        walkAssignTargetExprs(ct.nestedUnpack, [&](Expr const* e) { noteW(e); });
+                    }
                     noteW(ct.subscriptContainer.get()); noteW(ct.subscriptIndex.get());
                     noteW(ct.sliceContainer.get()); noteW(ct.sliceStart.get()); noteW(ct.sliceStop.get()); noteW(ct.sliceStep.get());
+                    noteW(ct.attrObject.get());
                 }
                 return;
             case StmtKind::AugAssign:
@@ -1934,8 +3207,11 @@ private:
                 if (s.attrTargetObject) noteW(s.attrTargetObject.get());
                 return;
             case StmtKind::For:
-                for (auto& t : s.forTargets) scope->locals.insert(t);
-                for (auto& t : s.forNestedTargets) walkAssignTargetNames(t, [&](std::string const& nm) { scope->locals.insert(nm); });
+                for (auto& t : s.forTargets) if (!declaredElsewhere(t)) scope->locals.insert(t);
+                for (auto& t : s.forNestedTargets) {
+                    walkAssignTargetNames(t, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->locals.insert(nm); });
+                    walkAssignTargetExprs(t, [&](Expr const* e) { noteW(e); });
+                }
                 noteW(s.forIter.get());
                 collectLocals(scope, s.thenBody, false);
                 collectLocals(scope, s.elseBody, false);
@@ -1960,9 +3236,35 @@ private:
             case StmtKind::ExprStmt:
                 noteW(s.exprStmtValue.get());
                 return;
+            case StmtKind::Pass:
+                // A bare variable annotation is a compile-time local
+                // declaration even without a runtime value. It can be a
+                // valid enclosing binding for a nested `nonlocal`.
+                if (s.isBareAnnotation && !s.name.empty() && !declaredElsewhere(s.name))
+                    scope->locals.insert(s.name);
+                return;
             case StmtKind::Global: case StmtKind::Nonlocal:
+                // At module scope `global` has no different storage target,
+                // but it still makes a declared-yet-unassigned module name
+                // resolvable for the ordinary runtime NameError path.
+                if (scope == root_ && s.kind == StmtKind::Global)
+                    for (auto const& nm : s.targets) scope->locals.insert(nm);
+                return;
+            case StmtKind::ClassRegister:
+                // Class-suite `global` assignments are emitted at the class
+                // statement's execution point but use the module's storage.
+                for (auto const& nm : s.classGlobalNames) {
+                    scope->locals.insert(nm);
+                    scope->crossScopeGlobals.insert(nm);
+                }
                 return;
             case StmtKind::FunctionDef: {
+                // Function defaults and decorators execute in the defining
+                // scope. Assignment expressions in them bind there too;
+                // comprehension iteration targets are collected into their
+                // own implicit scopes by prepareComprehensionScopesInExpr.
+                for (auto const& param : s.params) noteW(param.defaultValue.get());
+                for (auto const& decorator : s.decorators) noteW(decorator.get());
                 scope->locals.insert(s.name);
                 ScopeNode* child = newScope(&s, scope, s.name);
                 // A decorated def (`@dec\ndef f(): ...`) is never emitted
@@ -1984,23 +3286,6 @@ private:
                 scope->nestedFuncScope[s.name] = child;
                 child->isGenerator = stmtsContainYieldStmt(s.thenBody);
                 child->isAsync = s.isAsync;
-                if (child->isAsync && child->isGenerator) {
-                    // Real Python supports `async def` generators (a
-                    // function with both `async` and `yield`), consumed
-                    // via `async for`. This engine's generator lowering
-                    // (a `pyrt::GenTask` C++20 coroutine, synchronously
-                    // pull-driven via `resumeNext()`) and its async
-                    // lowering (a `pyrt::AsyncTask` C++20 coroutine,
-                    // driven by the real event loop - see pyrt.hpp's
-                    // async-engine section) are two different, mutually
-                    // exclusive coroutine machineries; combining them
-                    // into one genuinely async-and-lazy generator is a
-                    // real, not-yet-implemented extension, not something
-                    // safe to silently approximate as one or the other -
-                    // reported as a clear diagnostic instead, per this
-                    // project's "no silent semantic simplification" rule.
-                    diags_.error(s.line, 1, "'async def' functions containing 'yield' (async generators) are not supported by this engine");
-                }
                 collectGlobalNonlocalDecls(child, s.thenBody);
                 collectLocals(child, s.thenBody);
                 return;
@@ -2030,12 +3315,22 @@ private:
             });
         };
         for (auto const& s : stmts) {
-            // See collectLocalsOne's matching sweep call for why this is
-            // needed: a comprehension-hoisted lambda-def lives in a
-            // CompClause/Expr slot, not an ordinary sibling statement, so
-            // the switch below never reaches it on its own. Same scope -
-            // comprehensions don't introduce their own scope here.
-            forEachComprehensionHoisted(s, [&](std::vector<Stmt> const& hoisted) { collectFreeRefs(scope, hoisted); });
+            // A generator expression's deferred body is a nested closure even
+            // though it has no Stmt body. Record its free names before
+            // resolveCaptures runs; this is what promotes any referenced
+            // enclosing local into a shared Box cell.
+            forEachExprOfStmt(s, [&](Expr const* expr) {
+                collectComprehensionFreeRefsInExpr(scope, expr);
+            });
+            // Comprehension lambda-defs live in AST hoist slots rather than
+            // ordinary statement position. Recurse using the same lexical
+            // scope routing that collectLocalsOne used (including genexp
+            // scopes) so each synthetic function resolves its captures from
+            // the correct owner.
+            forEachScopedEmbeddedHoistedStmts(scope, s,
+                [&](ScopeNode* hoistScope, std::vector<Stmt> const& hoisted) {
+                    collectFreeRefs(hoistScope, hoisted);
+                });
             switch (s.kind) {
                 case StmtKind::Print:
                     for (auto& a : s.args) noteExpr(a.get());
@@ -2043,8 +3338,10 @@ private:
                     break;
                 case StmtKind::Assign:
                     noteExpr(s.value.get());
+                    for (auto const& t : s.nestedTargets) walkAssignTargetExprs(t, [&](Expr const* e) { noteExpr(e); });
                     if (s.subscriptTargetContainer) { noteExpr(s.subscriptTargetContainer.get()); noteExpr(s.subscriptTargetIndex.get()); }
                     if (s.sliceTargetContainer) { noteExpr(s.sliceTargetContainer.get()); noteExpr(s.sliceTargetStart.get()); noteExpr(s.sliceTargetStop.get()); noteExpr(s.sliceTargetStep.get()); }
+                    if (s.attrTargetObject) noteExpr(s.attrTargetObject.get());
                     // A plain `name = value` normally just defines a fresh
                     // local (never a "read" of an ancestor's variable) - but
                     // if `name` was declared `nonlocal`, it's excluded from
@@ -2062,8 +3359,12 @@ private:
                     for (auto const& ct : s.chainedTargets) {
                         noteExpr(ct.subscriptContainer.get()); noteExpr(ct.subscriptIndex.get());
                         noteExpr(ct.sliceContainer.get()); noteExpr(ct.sliceStart.get()); noteExpr(ct.sliceStop.get()); noteExpr(ct.sliceStep.get());
+                        noteExpr(ct.attrObject.get());
                         if (!ct.name.empty() && scope->nonlocalDecls.count(ct.name)) scope->freeVars.insert(ct.name);
-                        if (ct.isNestedUnpack) walkAssignTargetNames(ct.nestedUnpack, [&](std::string const& nm) { if (scope->nonlocalDecls.count(nm)) scope->freeVars.insert(nm); });
+                        if (ct.isNestedUnpack) {
+                            walkAssignTargetNames(ct.nestedUnpack, [&](std::string const& nm) { if (scope->nonlocalDecls.count(nm)) scope->freeVars.insert(nm); });
+                            walkAssignTargetExprs(ct.nestedUnpack, [&](Expr const* e) { noteExpr(e); });
+                        }
                     }
                     break;
                 case StmtKind::AugAssign:
@@ -2088,6 +3389,11 @@ private:
                     break;
                 case StmtKind::For:
                     noteExpr(s.forIter.get());
+                    for (auto const& target : s.forTargets) if (scope->nonlocalDecls.count(target)) scope->freeVars.insert(target);
+                    for (auto const& t : s.forNestedTargets) {
+                        walkAssignTargetNames(t, [&](std::string const& nm) { if (scope->nonlocalDecls.count(nm)) scope->freeVars.insert(nm); });
+                        walkAssignTargetExprs(t, [&](Expr const* e) { noteExpr(e); });
+                    }
                     collectFreeRefs(scope, s.thenBody);
                     collectFreeRefs(scope, s.elseBody);
                     break;
@@ -2104,6 +3410,7 @@ private:
                     break;
                 case StmtKind::FunctionDef: {
                     for (auto& p : s.params) noteExpr(p.defaultValue.get());
+                    for (auto const& decorator : s.decorators) noteExpr(decorator.get());
                     ScopeNode* child = scope->nestedFuncScope.at(s.name);
                     collectFreeRefs(child, s.thenBody);
                     break;
@@ -2155,13 +3462,19 @@ private:
         }
     }
 
-    // bottom-up: propagate child free-vars into parent (box or forward)
+    // bottom-up: propagate child free-vars into parent (box or forward).
+    // Module names are globals, not closure cells: nested functions resolve
+    // them through translation-unit storage and must never turn the root's
+    // `pyrt::Val` into a Box that breaks direct runtime operations.
     void resolveCaptures(ScopeNode* scope) {
         for (auto* child : scope->children) resolveCaptures(child);
         for (auto* child : scope->children) {
             for (auto const& nm : child->freeVars) {
-                if (scope->locals.count(nm)) scope->boxed.insert(nm);
-                else scope->freeVars.insert(nm);
+                if (scope->locals.count(nm)) {
+                    if (scope != root_) scope->boxed.insert(nm);
+                } else if (scope != root_) {
+                    scope->freeVars.insert(nm);
+                }
             }
         }
     }
@@ -2226,10 +3539,10 @@ private:
     SKind inferKind(ScopeNode* scope, Expr const* e) {
         if (!e) return SKind::NoneT;
         switch (e->kind) {
-            // Every Python integer uses the boxed SKind::Int representation;
-            // its runtime Val transparently stores either int64 or BigInt.
-            // Literal width therefore never changes local typing or enables
-            // an overflow-prone native-int specialization.
+            // Every Python integer infers as SKind::Int regardless of width.
+            // The ordinary representation is Val (int64 or BigInt); a
+            // separate guarded `_i64` emitter uses only proven in-range
+            // values and preserves the generic fallback for exact semantics.
             case ExprKind::IntLit: return SKind::Int;
             case ExprKind::FloatLit: return SKind::Float;
             case ExprKind::BoolLit: return SKind::Bool;
@@ -2254,14 +3567,13 @@ private:
             // type inference runs - but a stored/passed lambda value is a
             // pyrt::Val (SKind::Dynamic) via Name's own case below anyway.
             case ExprKind::Lambda: return SKind::Dynamic;
-            // Comprehensions always materialize a real list/set/dict (a
-            // generator expression does too - see ast.hpp's note on
-            // isGenExp), so their static kind is exactly like the
-            // corresponding literal's.
-            case ExprKind::ListComp: return SKind::List;
+            // List/set/dict comprehensions materialize their corresponding
+            // containers. A generator expression instead returns a lazy
+            // `generator` iterator, which always stays in the dynamic Val tier.
+            case ExprKind::ListComp: return e->isGenExp ? SKind::Dynamic : SKind::List;
             case ExprKind::SetComp: return SKind::Set;
             case ExprKind::DictComp: return SKind::Dict;
-            case ExprKind::FString: return SKind::Str;
+            case ExprKind::FString: return e->isTemplateString ? SKind::Dynamic : SKind::Str;
             case ExprKind::StreamRef: case ExprKind::EllipsisLit: return SKind::Dynamic;
             case ExprKind::Group: return inferKind(scope, e->lhs.get());
             case ExprKind::Name: {
@@ -2277,8 +3589,9 @@ private:
             case ExprKind::Unary: {
                 if (e->op == "not") return SKind::Bool;
                 // A literal-only expression (see foldConstInt's comment)
-                // is exactly known at this point, but every Python integer
-                // literal/fold still uses the boxed integer representation.
+                // is exactly known at this point. The ordinary representation
+                // is boxed; guarded `_i64` emission accepts only in-range
+                // folds and keeps the generic fallback.
                 if (e->op == "-" || e->op == "+") {
                     if (foldConstInt(e)) return SKind::Int;
                 }
@@ -2352,9 +3665,32 @@ private:
                 }
                 return SKind::Dynamic;
             }
-            case ExprKind::MethodCall: return SKind::Dynamic;
+            case ExprKind::MethodCall: {
+                // A literal, statically known ctypes declaration has a
+                // compiler-known native return kind for exact positional
+                // calls. This is needed by guarded native integer kernels;
+                // all other method calls keep the ordinary boxed Val kind.
+                if (ctypesShimRequested_ && e->lhs && e->lhs->kind == ExprKind::Name &&
+                    ctypesLibraries_.count(e->lhs->strVal) && isRootCtypesLibraryBinding(scope, e->lhs->strVal)) {
+                    auto spec = ctypesFunctions_.find(ctypesFunctionKey(e->lhs->strVal, e->strVal));
+                    bool directShape = spec != ctypesFunctions_.end() && spec->second.hasArgumentTypes &&
+                                       e->args.size() == spec->second.argumentTypes.size();
+                    for (auto const& arg : e->args)
+                        if (!arg.keyword.empty() || arg.isStarArgs || arg.isStarKwargs) directShape = false;
+                    if (directShape) {
+                        switch (spec->second.returnType) {
+                            case CtypesValueType::CInt: return SKind::Int;
+                            case CtypesValueType::CDouble: return SKind::Float;
+                            case CtypesValueType::CBool: return SKind::Bool;
+                            case CtypesValueType::Void: return SKind::NoneT;
+                            case CtypesValueType::CCharP: return SKind::Dynamic;
+                        }
+                    }
+                }
+                return SKind::Dynamic;
+            }
             case ExprKind::Attribute: return SKind::Dynamic; // instance data/bound method - always pyrt::Val
-            case ExprKind::Subscript: return SKind::Dynamic;
+            case ExprKind::Subscript: case ExprKind::Slice: return SKind::Dynamic;
             case ExprKind::Ternary:
                 return mergeKind(inferKind(scope, e->lhs.get()), inferKind(scope, e->rhs.get()));
             case ExprKind::Walrus: {
@@ -2376,14 +3712,10 @@ private:
                 // mistakenly does call inferKind on one fails loudly via
                 // Dynamic (always-safe fallback) instead of UB.
                 return SKind::Dynamic;
-            // A Yield node reaching general kind-inference means it's being
-            // used somewhere other than the one supported shape (a bare
-            // `yield value`/`yield from iterable` expression-statement,
-            // specially intercepted at the statement level - see
-            // emitStmt's StmtKind::ExprStmt case and emitExpr's own Yield
-            // case for the actual diagnostic). Dynamic here is always a
-            // safe placeholder; the real compile error is raised at
-            // emission time, not here.
+            // Yield expressions are normally lowered to a direct
+            // suspension assignment before type inference. Keep Dynamic as
+            // a safe kind for any remaining direct Yield node; unsupported
+            // `yield from` expression placements are diagnosed by emitExpr.
             case ExprKind::Yield: return SKind::Dynamic;
         }
         return SKind::Dynamic;
@@ -2440,17 +3772,17 @@ private:
                         }
                         break;
                     case StmtKind::For:
-                        if (s.forTargets.size() == 1 && s.forIter && s.forIter->kind == ExprKind::Call &&
+                        if (s.forTargets.size() == 1 && !declaredElsewhere(s.forTargets[0]) && s.forIter && s.forIter->kind == ExprKind::Call &&
                             s.forIter->lhs->kind == ExprKind::Name && s.forIter->lhs->strVal == "range") {
                             scope->kinds[s.forTargets[0]] = mergeKind(scope->kindOf(s.forTargets[0]), SKind::Int);
                         } else {
-                            for (auto& t : s.forTargets) scope->kinds[t] = SKind::Dynamic;
+                            for (auto& t : s.forTargets) if (!declaredElsewhere(t)) scope->kinds[t] = SKind::Dynamic;
                         }
-                        for (auto& t : s.forNestedTargets) walkAssignTargetNames(t, [&](std::string const& nm) { scope->kinds[nm] = SKind::Dynamic; });
+                        for (auto& t : s.forNestedTargets) walkAssignTargetNames(t, [&](std::string const& nm) { if (!declaredElsewhere(nm)) scope->kinds[nm] = SKind::Dynamic; });
                         gather(s.thenBody);
                         gather(s.elseBody);
                         break;
-                    case StmtKind::While: gather(s.thenBody); gather(s.elseBody); break;
+                    case StmtKind::While: gather(s.whileCondHoisted); gather(s.thenBody); gather(s.elseBody); break;
                     case StmtKind::If: gather(s.thenBody); gather(s.elseBody); break;
                     case StmtKind::FunctionDef:
                         // handled as its own scope elsewhere; just nothing to add here
@@ -2501,6 +3833,7 @@ private:
         // for a name that's read/written from more than one scope.
         for (auto const& nm : scope->globalDecls) scope->kinds[nm] = SKind::Dynamic;
         for (auto const& nm : scope->nonlocalDecls) scope->kinds[nm] = SKind::Dynamic;
+        for (auto const& nm : scope->crossScopeGlobals) scope->kinds[nm] = SKind::Dynamic;
     }
 
     // A plain assignment target's effective storage kind must come from
@@ -2529,25 +3862,32 @@ private:
     }
 
     // Is `name`, as read/assigned textually within `scope` (the ordinary
-    // *lexical* scope - NOT pre-resolved via `resolveOwnerScope`), one of
-    // the ordinary function-locals `declareIfNeeded` gave an
-    // `__ub_<name>` bound-flag to? False for: module scope (`root_`, not
-    // instrumented at all - see declareIfNeeded); a name that's actually
-    // `global`/`nonlocal` in `scope` (`resolveOwnerScope` routes it to a
-    // *different* C++ scope - `root_`, or an enclosing function's own
-    // frame - whose `__ub_<name>` flag a nested closure would need to
-    // share via the same boxed-capture mechanism `vid(name)` itself
-    // already uses for `nonlocal`; deliberately not implemented this
-    // round, a disclosed narrower gap rather than risking a flag that
-    // silently goes out of sync across the closure boundary); a
-    // parameter / `*args` / `**kwargs` name (always bound the instant the
-    // function starts running); and a nested `def`'s own name (its
-    // `Closure` cell is pre-declared and filled in by a different,
-    // not-yet-instrumented mechanism - see emitNestedFunctionDef; also a
-    // disclosed narrower gap, not this change's scope).
+    // *lexical* scope - NOT pre-resolved via `resolveOwnerScope`), backed by
+    // a binding flag? Ordinary function locals use `__ub_<name>` and raise
+    // UnboundLocalError; module values use `pyrt_global_bound_<name>` and
+    // raise NameError. A `global` declaration routes to the module flag;
+    // a `nonlocal` name resolves to its owning function's flag. Captured
+    // locals use Box<bool> so that flag is shared with closure copies.
+    // Parameters and `*args`/`**kwargs` start bound; function-local nested
+    // def values still use their own separate definition-time mechanism.
     bool isBoundTracked(ScopeNode* scope, std::string const& name) {
-        if (scope == root_) return false;
-        if (scope->noBoundTracking) return false;
+        if (!scope || scope->noBoundTracking) return false;
+        if (scope == root_) {
+            if (!scope->locals.count(name)) return false;
+            auto function = scope->nestedFuncScope.find(name);
+            // A plain top-level def is emitted as a static free C++ function,
+            // not a module variable; its separate definition-time flag is
+            // checked by guardTopLevelFunctionRead rather than checkedRead.
+            // Decorated/conditional/nested function values have module storage
+            // and are tracked here like other names.
+            if (function != scope->nestedFuncScope.end() && function->second->topLevelStmt) return false;
+            return true;
+        }
+        // The recognized c_int kernel has exactly one accumulator assigned
+        // before the loop and one loop target bound before its body; it has
+        // no other local reads. Skip redundant ULE flags/checks in this raw
+        // body, while the generic Val entry point retains exact error behavior.
+        if (rawIntMode_ && rawIntCtypesKernel_ && rawIntTarget_ == scope) return false;
         if (resolveOwnerScope(scope, name) != scope) return false;
         if (scope->params.count(name)) return false;
         if (scope->starArgs && name == *scope->starArgs) return false;
@@ -2557,40 +3897,50 @@ private:
         return true;
     }
 
-    // Wraps a plain local's raw `vid(name)` read with the
-    // `pyrt::requireBound` runtime check when `name` is bound-tracked in
-    // `scope` (see `isBoundTracked`) - shared by every "read this local's
-    // CURRENT value" call site (the generic Name-as-value case in
-    // `emitExpr`, a local-variable-held-callable call target, and
-    // AugAssign's own "current value" read of its target) so they all get
-    // the exact same `UnboundLocalError` coverage with one implementation.
-    // `scope` here must already be the name's OWNER scope (the result of
-    // `resolveOwnerScope`, or of the usual "walk up until a scope's
-    // `locals` has it" search) - a free variable captured from an
-    // *enclosing* function is deliberately left unguarded (see
-    // `isBoundTracked`'s doc comment on nested-closure scope) rather than
-    // trying to share a bound-flag across a closure-capture boundary.
+    // Wraps a bound-tracked read with the right Python error: module values
+    // use NameError, ordinary function locals and captured function locals
+    // use UnboundLocalError. `scope` is the name's storage owner (or the
+    // lexical scope for a local); captured values and their Box<bool> bound
+    // flags are shared by closure copies.
     std::string checkedRead(ScopeNode* scope, std::string const& name) {
         if (!isBoundTracked(scope, name)) return vid(name);
+        if (scope == root_)
+            return "pyrt::requireGlobalBound(" + globalBoundId(name) + ", " + vid(name) + ", " + cppStringLiteral(name) + ")";
         return "pyrt::requireBound(" + ubid(name) + ", " + vid(name) + ", " + cppStringLiteral(name) + ")";
     }
 
-    // Marks a plain local `name` as now-assigned (see `ubid`'s doc
-    // comment) - called right after every ordinary write to it, from
-    // every statement form that can bind a plain name: simple assignment
-    // (`emitAssignTargetDestructure`'s leaf case, which also covers every
-    // tuple/star-unpack - primary, `for`-loop, comprehension, and chained
-    // alike), the legacy bare-name-tuple fast path, a chained-assignment
-    // simple-name link, `for`-loop/comprehension single-name targets,
-    // augmented assignment, and the walrus operator. A no-op when `name`
-    // isn't bound-tracked in `scope` (see `isBoundTracked`) - e.g. a
-    // `global`/`nonlocal` rewrite target, which `resolveOwnerScope` would
-    // already have routed to some *other* scope before this is ever
-    // called with that other scope, so `scope` itself not owning `name`
-    // here always means "nothing to mark".
+    bool isPlainTopLevelFunction(ScopeNode* owner, std::string const& name) const {
+        if (owner != root_) return false;
+        auto function = owner->nestedFuncScope.find(name);
+        return function != owner->nestedFuncScope.end() && function->second->topLevelStmt &&
+               !(function->second->def && function->second->def->isLambdaSynthetic);
+    }
+
+    // Preserve Python's module NameError for direct `def` names even though
+    // their callable implementation is a static C++ free function rather
+    // than a module variable. The comma operator evaluates the guard before
+    // the function value/call (and before any call arguments).
+    std::string guardTopLevelFunctionRead(std::string const& name, std::string const& expression) {
+        return "(pyrt::requireGlobalNameBound(" + globalBoundId(name) + ", " + cppStringLiteral(name) + "), " + expression + ")";
+    }
+
+    // Selects the companion flag for ordinary locals or module bindings.
+    // A `global` declaration keeps the generated flag at root_ even though
+    // the write is emitted inside a function; a `nonlocal` write resolves
+    // to the owning function's shared boxed flag.
+    std::string bindingFlagId(ScopeNode* scope, std::string const& name) {
+        ScopeNode* bindingScope = resolveOwnerScope(scope, name);
+        return bindingScope == root_ ? globalBoundId(name) : ubid(name);
+    }
+
+    // Marks a binding after a write, from every ordinary assignment form
+    // (including destructuring, loops, comprehensions, augmented assignment,
+    // walrus, and writes through `nonlocal`). Boxed locals share their bound
+    // flag with closures just like they share the value cell.
     void markBound(ScopeNode* scope, std::string const& name, std::ostringstream& out, int indent) {
-        if (!isBoundTracked(scope, name)) return;
-        out << ind(indent) << ubid(name) << " = true;\n";
+        ScopeNode* bindingScope = resolveOwnerScope(scope, name);
+        if (!isBoundTracked(bindingScope, name)) return;
+        out << ind(indent) << bindingFlagId(bindingScope, name) << " = true;\n";
     }
 
     // Maps an augmented-assignment operator token (`+`, `//`, `&`, `<<`, ...)
@@ -2648,10 +3998,11 @@ private:
     // Emits a `ConstInt` (the exact compile-time-folded value of a
     // literal-only integer expression) as a `pyrt::Val::integer` for a
     // value that fits int64, or as a `pyrt::Val` wrapping a BigInt
-    // construction for an out-of-range value. Python ints stay boxed in
-    // both cases; the small representation is simply a compact int64-backed
-    // payload. Folding avoids compile-time overflow and preserves exact
-    // Python values such as `2**100`.
+    // construction for an out-of-range value. Ordinary code keeps the value
+    // boxed; guarded `_i64` mode emits only proven in-range constants as raw
+    // integers, while oversized literals disqualify that specialization.
+    // Folding avoids compile-time overflow and preserves exact Python values
+    // such as `2**100`.
     Emitted emitConstInt(ConstInt const& v) {
         long long small;
         if (v.toI64(small)) {
@@ -2674,11 +4025,11 @@ private:
     // Resolves a Name to its generated C++ identifier, independent of kind
     // - a READ (every call site passes the result straight into an
     // expression, never as an assignment target), so this goes through
-    // `checkedRead` for the same `UnboundLocalError` coverage the generic
-    // Name-expression case gets (see `checkedRead`'s own doc comment;
-    // `requireBound` returns a true reference, so this drops in
-    // transparently even at the one call site that needs a genuine
-    // mutable lvalue - a method-call receiver passed to
+    // `checkedRead` for the same binding-error coverage as the generic
+    // Name-expression case (UnboundLocalError for a local, NameError for a
+    // module global; see `checkedRead`). Its runtime helpers return a true
+    // reference, so this drops transparently into the one call site that
+    // needs a genuine mutable lvalue - a method-call receiver passed to
     // `pyrt::methodCall`'s `Val&` parameter).
     std::string resolveNameId(ScopeNode* scope, std::string const& name) {
         ScopeNode* s = scope;
@@ -2844,7 +4195,7 @@ private:
                     // already a local std::function closure variable.
                     ScopeNode* target = s->nestedFuncScope.at(e->strVal);
                     bool asFreeFunction = (s == root_) && target->topLevelStmt && !(target->def && target->def->isLambdaSynthetic);
-                    std::string callee = asFreeFunction ? fid(e->strVal) : vid(e->strVal);
+                    std::string callee = asFreeFunction ? fid(e->strVal) : checkedRead(s, e->strVal);
                     // `Val::funcNamed_` (rather than plain `Val::func_`)
                     // bakes this function's real Python-level name - and,
                     // if present, its docstring (a bare string-literal
@@ -2864,7 +4215,10 @@ private:
                             doc = first.exprStmtValue->strVal;
                         }
                     }
-                    return {"pyrt::Val::funcNamed_(" + callee + ", " + cppStringLiteral(e->strVal) + ", " + cppStringLiteral(doc) + ")", SKind::Dynamic};
+                    std::string functionValue = "pyrt::Val::funcNamed_(" + callee + ", " + cppStringLiteral(e->strVal) + ", " + cppStringLiteral(doc) + ")";
+                    if (asFreeFunction)
+                        functionValue = guardTopLevelFunctionRead(e->strVal, functionValue);
+                    return {functionValue, SKind::Dynamic};
                 }
                 return {s ? checkedRead(s, e->strVal) : vid(e->strVal), s ? s->kindOf(e->strVal) : SKind::Dynamic};
             }
@@ -2943,10 +4297,10 @@ private:
                 // every pure-literal case this engine's own bignum tests
                 // exercise (`2**100`, `9223372036854775807 + 1`,
                 // `5000000000 * 5000000000`, `1 << 100`, ...), computed
-                // exactly here at transpile time. The generated program
-                // embeds a small int64-backed Val when it fits or constructs
-                // the exact BigInt value otherwise; it never repeats the
-                // compile-time arithmetic at runtime.
+                // exactly here at transpile time. Ordinary code embeds a
+                // small int64-backed Val when it fits or constructs the exact
+                // BigInt otherwise; guarded `_i64` mode emits only in-range
+                // raw constants, and never repeats the folded arithmetic.
                 if (e->op == "+" || e->op == "-" || e->op == "*" || e->op == "**" || e->op == "<<") {
                     if (auto folded = foldConstInt(e)) return emitConstInt(*folded);
                 }
@@ -2954,12 +4308,12 @@ private:
                 Emitted b = emitExpr(scope, e->rhs.get());
                 bool bothNative = isNativeKind(a.kind) && isNativeKind(b.kind);
                 bool hasFloat = a.kind == SKind::Float || b.kind == SKind::Float;
-                // Only floating-point operations stay unboxed. Integer
-                // results (including bool arithmetic, shifts, floor-div, and
-                // modulo) still go through Val so they can promote to BigInt;
-                // keep their static SKind::Int tag, though, so exact-shape
-                // integer fast-path calls (notably recursive calls) can avoid
-                // rebuilding generic argument vectors without narrowing.
+                // Outside rawIntMode_, only floating-point operations stay
+                // unboxed. Integer results (including bool arithmetic,
+                // shifts, floor-div, and modulo) go through Val so they can
+                // promote to BigInt. The guarded `_i64` emitter handles its
+                // narrow raw-integer cases separately and falls back on
+                // overflow.
                 if (bothNative && hasFloat && (e->op == "+" || e->op == "-" || e->op == "*"))
                     return {"(" + a.code + " " + e->op + " " + b.code + ")", SKind::Float};
                 if (bothNative && e->op == "/")
@@ -2999,9 +4353,10 @@ private:
                        : e->op == "**" ? "opPow" : e->op == "&" ? "opBitAnd" : e->op == "|" ? "opBitOr"
                        : e->op == "^" ? "opBitXor" : e->op == "<<" ? "opLShift" : e->op == "@" ? "opMatMul" : "opRShift";
                 SKind resultKind = binaryResultKind(a.kind, b.kind, e->op, e->rhs.get());
-                // SKind::Int is still represented by Val, not raw int64. It
-                // is nevertheless precise enough to select an integer fast
-                // overload, whose boxed signature preserves BigInt behavior.
+                // In ordinary codegen mode SKind::Int is represented by
+                // Val, not raw int64; rawIntMode_ overrides this only for a
+                // guarded specialization. This precise kind still selects
+                // boxed integer helpers that preserve BigInt behavior.
                 return {"pyrt::" + fn + "(" + toVal(a) + ", " + toVal(b) + ")",
                         resultKind == SKind::Int ? SKind::Int : SKind::Dynamic};
             }
@@ -3079,11 +4434,14 @@ private:
                 for (std::size_t i = 0; i < conds.size(); ++i) { if (i) joined += " && "; joined += conds[i]; }
                 return {"(" + joined + ")", SKind::Bool};
             }
-            case ExprKind::FString: return {"pyrt::Val::str(" + emitFString(scope, e) + ")", SKind::Str};
+            case ExprKind::FString:
+                if (e->isTemplateString) return {emitTemplate(scope, e), SKind::Dynamic};
+                return {"pyrt::Val::str(" + emitFString(scope, e) + ")", SKind::Str};
             case ExprKind::Call: return emitCall(scope, e);
             case ExprKind::MethodCall: return emitMethodCall(scope, e);
             case ExprKind::Attribute: return emitAttribute(scope, e);
             case ExprKind::Subscript: return emitSubscript(scope, e);
+            case ExprKind::Slice: return emitSliceObject(scope, e);
             case ExprKind::Ternary: {
                 // `trueVal if cond else falseVal`. C++'s `?:` already
                 // evaluates the condition exactly once and only the taken
@@ -3126,10 +4484,10 @@ private:
                 bool track = s && isBoundTracked(s, e->strVal);
                 if (isNativeKind(declKind)) {
                     std::string rhs = isNativeKind(v.kind) ? v.code : (declKind == SKind::Int ? "(" + v.code + ").asInt()" : declKind == SKind::Float ? "(" + v.code + ").asDouble()" : "(" + v.code + ").truthy()");
-                    if (track) return {"(" + id + " = " + rhs + ", " + ubid(e->strVal) + " = true, " + id + ")", declKind};
+                    if (track) return {"(" + id + " = " + rhs + ", " + bindingFlagId(s, e->strVal) + " = true, " + id + ")", declKind};
                     return {"(" + id + " = " + rhs + ")", declKind};
                 }
-                if (track) return {"(" + id + " = " + toVal(v) + ", " + ubid(e->strVal) + " = true, " + id + ")", SKind::Dynamic};
+                if (track) return {"(" + id + " = " + toVal(v) + ", " + bindingFlagId(s, e->strVal) + " = true, " + id + ")", SKind::Dynamic};
                 return {"(" + id + " = " + toVal(v) + ")", SKind::Dynamic};
             }
             case ExprKind::Lambda:
@@ -3152,141 +4510,130 @@ private:
                 diags_.error(e->line, e->col, "can't use starred expression here");
                 return {"pyrt::Val::none()", SKind::Dynamic};
             case ExprKind::Yield:
-                // A bare `yield value`/`yield from iterable` *statement*
-                // (the one supported shape) never reaches here - it's
-                // specially intercepted directly in emitStmt's
-                // StmtKind::ExprStmt case, before the generic emitExpr
-                // dispatch, so this generic path is only ever reached for
-                // every OTHER, unsupported position a `yield` expression
-                // could appear in Python (e.g. `x = yield val` - receiving
-                // a value via a future `.send()` call, which this engine's
-                // eager-materialization generator model has no way to
-                // support; or `yield` nested inside a larger expression
-                // like `print(yield 5)`). Reported as a clear, loud
-                // diagnostic rather than silently mishandling it - see
-                // DOCUMENTATION.md's generator-support section for the
-                // exact supported/unsupported shapes.
-                diags_.error(e->line, e->col, "'yield' is only supported as a standalone statement ('yield value', bare 'yield', or 'yield from iterable') - this engine's generator functions eagerly collect every yielded value rather than truly suspending/resuming, so there is no way to receive a value sent back into a 'yield' expression (e.g. 'x = yield value') or to use 'yield' nested inside another expression");
-                return {"pyrt::Val::none()", SKind::Dynamic};
+                if (e->op == "from") {
+                    diags_.error(e->line, e->col,
+                        "'yield from' in this expression context is not supported by this engine");
+                    return {"pyrt::Val::none()", SKind::Dynamic};
+                }
+                if (!inGeneratorBody_ && !inAsyncGeneratorBody_) {
+                    diags_.error(e->line, e->col, "'yield' outside generator body");
+                    return {"pyrt::Val::none()", SKind::Dynamic};
+                }
+                // C++20 co_yield is itself an expression: its yield_value
+                // awaiter returns the value passed to Python's generator
+                // send()/asend() when execution resumes (None for next()/
+                // __anext__). This makes ordinary yield expressions usable
+                // in assignments, arithmetic, return values, displays, and
+                // other always-evaluated expression positions without
+                // flattening them into a statement or guessing their result.
+                {
+                    Emitted value = e->lhs ? emitExpr(scope, e->lhs.get())
+                                           : Emitted{"pyrt::Val::none()", SKind::NoneT};
+                    return {"(co_yield " + toVal(value) + ")", SKind::Dynamic};
+                }
         }
         return {"pyrt::Val::none()", SKind::Dynamic};
     }
 
-    // Emits a list/set/dict comprehension (or generator expression, which
-    // parses to the same ListComp node with isGenExp set - see ast.hpp) as
-    // a self-contained, immediately-invoked C++ lambda expression that
-    // builds and returns the result container. `[&]` captures the
-    // enclosing scope by reference, so the comprehension's own `for`-target
-    // name(s) - pre-declared as ordinary pyrt::Val locals of the enclosing
-    // function/module scope by collectLocalsOne (see walkWalrusTargets'
-    // ListComp/SetComp/DictComp case) - are simply assigned into directly,
-    // exactly like a plain `for` loop's target: this engine's deliberate
-    // simplification is that a comprehension's loop variable(s) leak into
-    // the enclosing scope rather than getting Python 3's true isolated
-    // per-comprehension scope (disclosed in the README's limitations list).
-    // Clauses nest left-to-right (`[x*y for x in a for y in b]` loops `y`
-    // inside `x`, matching CPython's exact evaluation order), each with its
-    // own short-circuiting chain of zero or more `if` filters. A `for`
-    // clause iterating a literal `range(...)` call gets the same
-    // range-specialized loop as plain `for` loops (see emitFor). Its
-    // bounds/counter/step are BigInts, not raw int64_t, so ranges retain
-    // Python's arbitrary-precision semantics. The specialized loop avoids
-    // a general range-iterator dispatch, but still performs BigInt counter
-    // updates and boxes each iteration value as a `pyrt::Val`.
-    Emitted emitComprehension(ScopeNode* scope, Expr const* e) {
-        SKind resultKind = e->kind == ExprKind::ListComp ? SKind::List : e->kind == ExprKind::SetComp ? SKind::Set : SKind::Dict;
-        std::string accT = nextTmp();
-        std::ostringstream body;
-        std::string accInit = resultKind == SKind::List ? "pyrt::Val::list_({})"
-                             : resultKind == SKind::Set  ? "pyrt::Val::set_({})"
-                                                          : "pyrt::Val::dict_({})";
-        body << ind(1) << "pyrt::Val " << accT << " = " << accInit << ";\n";
+    Emitted emitGeneratorExpression(ScopeNode* scope, Expr const* e) {
+        auto foundScope = genExpScopes_.find(e);
+        if (foundScope == genExpScopes_.end() || e->compClauses.empty()) {
+            diags_.error(e->line, e->col, "internal error: generator expression scope was not prepared");
+            return {"pyrt::Val::none()", SKind::Dynamic};
+        }
+        if (std::any_of(e->compClauses.begin(), e->compClauses.end(),
+                        [](CompClause const& clause) { return clause.isAsync; })) {
+            diags_.error(e->line, e->col, "asynchronous generator expressions are not supported");
+            return {"pyrt::Val::none()", SKind::Dynamic};
+        }
 
-        // Emits each hoisted lambda-def statement (see CompClause::
-        // iterHoisted/Expr::elementHoisted's doc comments) right at the
-        // exact point its original `lambda` expression would have been
-        // evaluated - on every single pass through this point, which is
-        // what gives the def-time-evaluated-default (`lambda i=i: ...`)
-        // idiom correct, fresh-per-iteration semantics inside a
-        // comprehension, matching CPython.
-        auto emitHoisted = [&](std::vector<Stmt> const& hoisted, int ind) {
-            for (auto const& hs : hoisted) emitStmt(scope, hs, body, ind);
+        ScopeNode* genScope = foundScope->second;
+        CompClause const& outerClause = e->compClauses.front();
+        std::string outerIterableT = nextTmp();
+        std::string outerIteratorT = nextTmp();
+        std::ostringstream outerSetup;
+        for (auto const& hoisted : outerClause.iterHoisted)
+            emitStmt(scope, hoisted, outerSetup, 1);
+        Emitted outerIterable = emitExpr(scope, outerClause.iter.get());
+        outerSetup << ind(1) << "pyrt::Val " << outerIterableT << " = " << toVal(outerIterable) << ";\n";
+        // PEP 289 requires both evaluating the outermost iterable and
+        // obtaining its iterator immediately, while every subsequent clause,
+        // filter, and result expression remains deferred until next().
+        outerSetup << ind(1) << "pyrt::Val " << outerIteratorT << " = pyrt::iterBuiltin(" << outerIterableT << ");\n";
+
+        std::ostringstream body;
+        std::unordered_set<std::string> declared;
+        for (auto const& name : genScope->locals) {
+            if (genScope->nestedFuncScope.count(name)) {
+                if (genScope->nestedFuncScope.at(name)->directStmt)
+                    body << ind(2) << "pyrt::Closure " << vid(name) << " = pyrt::Closure::make();\n";
+                continue;
+            }
+            declareIfNeeded(genScope, name, body, 2, declared);
+        }
+
+        auto emitHoisted = [&](ScopeNode* hoistScope, std::vector<Stmt> const& hoisted, int indent) {
+            for (auto const& stmt : hoisted) emitStmt(hoistScope, stmt, body, indent);
         };
 
-        std::function<void(std::size_t, int)> emitClause = [&](std::size_t idx, int indent) {
+        std::function<void(std::size_t, int)> emitClause;
+        emitClause = [&](std::size_t idx, int indent) {
             if (idx == e->compClauses.size()) {
-                emitHoisted(e->elementHoisted, indent);
-                bool dictSpread = resultKind == SKind::Dict && e->compElement &&
-                                  e->compElement->kind == ExprKind::Starred && e->compElement->op == "**" &&
-                                  !e->compDictValue;
-                bool iterableSpread = resultKind != SKind::Dict && e->compElement &&
-                                      e->compElement->kind == ExprKind::Starred && e->compElement->op == "*";
-                if (dictSpread) {
-                    // PEP 798: `{**mapping for mapping in mappings}` merges
-                    // each mapping at the comprehension's innermost point;
-                    // later repeated keys overwrite earlier values, just as
-                    // in an ordinary `{**a, **b}` display.
-                    Emitted mappingE = emitExpr(scope, e->compElement->lhs.get());
-                    body << ind(indent) << "pyrt::dictMergeInto(*" << accT << ".dict, " << toVal(mappingE) << ");\n";
-                } else if (iterableSpread) {
-                    // PEP 798: `[*items for items in groups]`,
-                    // `{*items for items in groups}`, and starred generator
-                    // expressions splice every item yielded by the result
-                    // expression into the result container on this pass.
-                    Emitted iterE = emitExpr(scope, e->compElement->lhs.get());
-                    std::string expandedT = nextTmp(), itemT = nextTmp();
-                    body << ind(indent) << "pyrt::ValList " << expandedT << " = pyrt::iterableToList(" << toVal(iterE) << ");\n";
-                    body << ind(indent) << "for (auto& " << itemT << " : " << expandedT << ") {\n";
-                    if (resultKind == SKind::Set) {
-                        body << ind(indent + 1) << accT << ".dict->set(" << itemT << ", pyrt::Val::none());\n";
-                    } else {
-                        body << ind(indent + 1) << accT << ".list->push_back(" << itemT << ");\n";
-                    }
+                emitHoisted(genScope, e->elementHoisted, indent);
+                bool iterableSpread = e->compElement &&
+                    e->compElement->kind == ExprKind::Starred && e->compElement->op == "*";
+                if (iterableSpread) {
+                    Emitted spread = emitExpr(genScope, e->compElement->lhs.get());
+                    std::string spreadValueT = nextTmp();
+                    std::string spreadIterT = nextTmp();
+                    std::string spreadItemT = nextTmp();
+                    std::string spreadExT = nextTmp();
+                    body << ind(indent) << "pyrt::Val " << spreadValueT << " = " << toVal(spread) << ";\n";
+                    body << ind(indent) << "pyrt::Val " << spreadIterT << " = pyrt::iterBuiltin(" << spreadValueT << ");\n";
+                    body << ind(indent) << "while (true) {\n";
+                    body << ind(indent + 1) << "pyrt::Val " << spreadItemT << ";\n";
+                    body << ind(indent + 1) << "try { " << spreadItemT << " = pyrt::nextBuiltin(" << spreadIterT
+                         << "); } catch (pyrt::PyException const& " << spreadExT << ") { if (pyrt::excIsA("
+                         << spreadExT << ".type, \"StopIteration\")) break; throw; }\n";
+                    body << ind(indent + 1) << "co_yield " << spreadItemT << ";\n";
                     body << ind(indent) << "}\n";
                 } else {
-                    Emitted elemE = emitExpr(scope, e->compElement.get());
-                    if (resultKind == SKind::Dict) {
-                        emitHoisted(e->dictValueHoisted, indent);
-                        Emitted valE = emitExpr(scope, e->compDictValue.get());
-                        body << ind(indent) << accT << ".dict->set(" << toVal(elemE) << ", " << toVal(valE) << ");\n";
-                    } else if (resultKind == SKind::Set) {
-                        body << ind(indent) << accT << ".dict->set(" << toVal(elemE) << ", pyrt::Val::none());\n";
-                    } else {
-                        body << ind(indent) << accT << ".list->push_back(" << toVal(elemE) << ");\n";
-                    }
+                    Emitted element = emitExpr(genScope, e->compElement.get());
+                    body << ind(indent) << "co_yield " << toVal(element) << ";\n";
                 }
                 return;
             }
-            CompClause const& cl = e->compClauses[idx];
-            bool rangeFast = !cl.isAsync && cl.nestedTargets.empty() && cl.targets.size() == 1 &&
-                             cl.iter->kind == ExprKind::Call && cl.iter->lhs->kind == ExprKind::Name && cl.iter->lhs->strVal == "range" &&
-                             cl.iter->args.size() >= 1 && cl.iter->args.size() <= 3 &&
-                             std::all_of(cl.iter->args.begin(), cl.iter->args.end(), [](CallArg const& a) {
-                                 return a.keyword.empty() && !a.isStarArgs && !a.isStarKwargs;
-                             });
-            std::string var = cl.targets.empty() ? std::string() : vid(cl.targets[0]);
 
-            // Wraps the remaining `if` filters (if any) around a recursive
-            // call into the next clause (or, at the last clause, the
-            // innermost element/insert body) - matching Python's exact
-            // short-circuit semantics (`if c1 if c2` only evaluates c2 when
-            // c1 is true).
-            std::function<void(std::size_t, int)> emitIfsThenRecurse = [&](std::size_t ci, int ind3) {
-                if (ci == cl.conditions.size()) { emitClause(idx + 1, ind3); return; }
-                if (ci < cl.condHoisted.size()) emitHoisted(cl.condHoisted[ci], ind3);
-                Emitted condE = emitExpr(scope, cl.conditions[ci].get());
-                std::string condCode = isNativeKind(condE.kind) ? (condE.kind == SKind::Bool ? condE.code : "((" + condE.code + ") != 0)") : "(" + condE.code + ").truthy()";
-                body << ind(ind3) << "if (" << condCode << ") {\n";
-                emitIfsThenRecurse(ci + 1, ind3 + 1);
-                body << ind(ind3) << "}\n";
+            CompClause const& clause = e->compClauses[idx];
+            std::string var = clause.targets.empty() ? std::string() : vid(clause.targets[0]);
+            bool rangeFast = idx != 0 && !clause.isAsync && clause.nestedTargets.empty() &&
+                             clause.targets.size() == 1 && clause.iter->kind == ExprKind::Call &&
+                             clause.iter->lhs->kind == ExprKind::Name && clause.iter->lhs->strVal == "range" &&
+                             clause.iter->args.size() >= 1 && clause.iter->args.size() <= 3 &&
+                             std::all_of(clause.iter->args.begin(), clause.iter->args.end(), [](CallArg const& arg) {
+                                 return arg.keyword.empty() && !arg.isStarArgs && !arg.isStarKwargs;
+                             });
+
+            std::function<void(std::size_t, int)> emitIfsThenRecurse = [&](std::size_t ci, int filterIndent) {
+                if (ci == clause.conditions.size()) {
+                    emitClause(idx + 1, filterIndent);
+                    return;
+                }
+                if (ci < clause.condHoisted.size())
+                    emitHoisted(genScope, clause.condHoisted[ci], filterIndent);
+                Emitted condition = emitExpr(genScope, clause.conditions[ci].get());
+                std::string conditionCode = truthyExpr(condition);
+                body << ind(filterIndent) << "if (" << conditionCode << ") {\n";
+                emitIfsThenRecurse(ci + 1, filterIndent + 1);
+                body << ind(filterIndent) << "}\n";
             };
 
             if (rangeFast) {
-                emitHoisted(cl.iterHoisted, indent);
+                emitHoisted(genScope, clause.iterHoisted, indent);
                 body << ind(indent) << "{\n";
                 std::vector<std::string> rawArgs;
-                for (auto const& arg : cl.iter->args) {
-                    Emitted value = emitExpr(scope, arg.value.get());
+                for (auto const& arg : clause.iter->args) {
+                    Emitted value = emitExpr(genScope, arg.value.get());
                     std::string raw = nextTmp();
                     body << ind(indent + 1) << "pyrt::Val " << raw << " = " << toVal(value) << ";\n";
                     rawArgs.push_back(raw);
@@ -3308,50 +4655,363 @@ private:
                 body << ind(indent + 1) << "pyrt::BigInt " << hiT << " = " << hiExpr << ";\n";
                 body << ind(indent + 1) << "pyrt::BigInt " << stepT << " = " << stepExpr << ";\n";
                 body << ind(indent + 1) << "if (" << stepT << ".isZero()) pyrt::pyError(\"ValueError: range() arg 3 must not be zero\");\n";
-                std::string markVar = (!cl.targets.empty() && isBoundTracked(scope, cl.targets[0]))
-                    ? (ind(indent + 2) + ubid(cl.targets[0]) + " = true;\n") : std::string();
-                body << ind(indent + 1) << "for (pyrt::BigInt " << iT << " = " << loT << "; pyrt::rangeHasNext(" << iT << ", " << hiT << ", " << stepT << "); "
-                     << iT << " = pyrt::BigInt::add(" << iT << ", " << stepT << ")) {\n";
-                body << ind(indent + 2) << var << " = pyrt::Val::bigint_(" << iT << ");\n" << markVar;
+                body << ind(indent + 1) << "for (pyrt::BigInt " << iT << " = " << loT << "; pyrt::rangeHasNext("
+                     << iT << ", " << hiT << ", " << stepT << "); " << iT << " = pyrt::BigInt::add("
+                     << iT << ", " << stepT << ")) {\n";
+                body << ind(indent + 2) << var << " = pyrt::Val::bigint_(" << iT << ");\n";
+                markBound(genScope, clause.targets[0], body, indent + 2);
                 emitIfsThenRecurse(0, indent + 2);
                 body << ind(indent + 1) << "}\n";
                 body << ind(indent) << "}\n";
                 return;
             }
 
-            emitHoisted(cl.iterHoisted, indent);
-            Emitted iterE = emitExpr(scope, cl.iter.get());
-            std::string iterT = nextTmp();
+            emitHoisted(genScope, clause.iterHoisted, indent);
             body << ind(indent) << "{\n";
-            body << ind(indent + 1) << "pyrt::Val " << iterT << " = " << toVal(iterE) << ";\n";
+            std::string iterObjT;
+            if (idx == 0) {
+                iterObjT = nextTmp();
+                body << ind(indent + 1) << "pyrt::Val " << iterObjT << " = " << outerIteratorT << ";\n";
+            } else {
+                Emitted iterable = emitExpr(genScope, clause.iter.get());
+                std::string iterableT = nextTmp();
+                iterObjT = nextTmp();
+                body << ind(indent + 1) << "pyrt::Val " << iterableT << " = " << toVal(iterable) << ";\n";
+                body << ind(indent + 1) << "pyrt::Val " << iterObjT << " = pyrt::iterBuiltin(" << iterableT << ");\n";
+            }
 
-            auto bindTargets = [&](std::string const& itemExpr, int ind2) {
-                if (!cl.nestedTargets.empty()) {
-                    std::string t = nextTmp();
-                    body << ind(ind2) << "pyrt::Val " << t << " = " << itemExpr << ";\n";
-                    AssignTarget wrapper; wrapper.isTuple = true; wrapper.items = cloneAssignTargets(cl.nestedTargets);
-                    emitAssignTargetDestructure(scope, wrapper, t, body, ind2);
-                } else if (cl.targets.size() == 1) {
-                    body << ind(ind2) << var << " = " << itemExpr << ";\n";
-                    markBound(scope, cl.targets[0], body, ind2);
+            auto bindTargets = [&](std::string const& itemExpr, int targetIndent) {
+                if (!clause.nestedTargets.empty()) {
+                    if (clause.nestedTargets.size() == 1) {
+                        emitAssignTargetDestructure(genScope, clause.nestedTargets.front(), itemExpr, body, targetIndent);
+                    } else {
+                        std::string valueT = nextTmp();
+                        body << ind(targetIndent) << "pyrt::Val " << valueT << " = " << itemExpr << ";\n";
+                        AssignTarget wrapper;
+                        wrapper.isTuple = true;
+                        wrapper.items = cloneAssignTargets(clause.nestedTargets);
+                        emitAssignTargetDestructure(genScope, wrapper, valueT, body, targetIndent);
+                    }
+                } else if (clause.targets.size() == 1) {
+                    body << ind(targetIndent) << var << " = " << itemExpr << ";\n";
+                    markBound(genScope, clause.targets[0], body, targetIndent);
                 } else {
-                    std::string t = nextTmp();
-                    body << ind(ind2) << "pyrt::Val " << t << " = " << itemExpr << ";\n";
-                    std::string vec = nextTmp();
-                    body << ind(ind2) << "pyrt::ValList " << vec << " = pyrt::unpackExact(" << t << ", " << cl.targets.size() << ");\n";
-                    for (std::size_t i = 0; i < cl.targets.size(); ++i) {
-                        body << ind(ind2) << vid(cl.targets[i]) << " = " << vec << "[" << i << "];\n";
-                        markBound(scope, cl.targets[i], body, ind2);
+                    std::string valueT = nextTmp(), valuesT = nextTmp();
+                    body << ind(targetIndent) << "pyrt::Val " << valueT << " = " << itemExpr << ";\n";
+                    body << ind(targetIndent) << "pyrt::ValList " << valuesT << " = pyrt::unpackExact(" << valueT
+                         << ", " << clause.targets.size() << ");\n";
+                    for (std::size_t i = 0; i < clause.targets.size(); ++i) {
+                        body << ind(targetIndent) << vid(clause.targets[i]) << " = " << valuesT << "[" << i << "];\n";
+                        markBound(genScope, clause.targets[i], body, targetIndent);
                     }
                 }
             };
 
-            if (cl.isAsync) {
-                std::string asyncIterT = nextTmp(), itemT = nextTmp(), exT = nextTmp();
-                body << ind(indent + 1) << "pyrt::Val " << asyncIterT << " = pyrt::asyncIterBuiltin(" << iterT << ");\n";
+            std::string itemT = nextTmp(), exT = nextTmp();
+            body << ind(indent + 1) << "while (true) {\n";
+            body << ind(indent + 2) << "pyrt::Val " << itemT << ";\n";
+            body << ind(indent + 2) << "try { " << itemT << " = pyrt::nextBuiltin(" << iterObjT
+                 << "); } catch (pyrt::PyException const& " << exT << ") { if (pyrt::excIsA("
+                 << exT << ".type, \"StopIteration\")) break; throw; }\n";
+            bindTargets(itemT, indent + 2);
+            emitIfsThenRecurse(0, indent + 2);
+            body << ind(indent + 1) << "}\n";
+            body << ind(indent) << "}\n";
+        };
+
+        emitClause(0, 2);
+        body << ind(2) << "co_return pyrt::GenReturn{false, pyrt::Val::none()};\n";
+        std::string code = "([&]() -> pyrt::Val {\n" + outerSetup.str();
+        code += ind(1) + "return pyrt::makeGenIterator([=]() mutable -> pyrt::GenTask {\n";
+        code += body.str();
+        code += ind(1) + "});\n" + ind(0) + "})()";
+        return {code, SKind::Dynamic};
+    }
+
+    // Emits a list/set/dict comprehension as a self-contained, immediately-
+    // invoked C++ lambda expression. Its first iterable is evaluated in the
+    // enclosing scope before any comprehension-local names are declared;
+    // targets, later iterables, filters, and result expressions use the
+    // comprehension's own ScopeNode. Generator expressions keep their
+    // separate lazy-coroutine path above.
+    // Clauses nest left-to-right (`[x*y for x in a for y in b]` loops `y`
+    // inside `x`, matching CPython's exact evaluation order), each with its
+    // own short-circuiting chain of zero or more `if` filters. Literal
+    // `range(...)` clauses retain the specialized BigInt-counter loop used by
+    // plain `for` statements; the outermost iterable/bounds are prepared
+    // before the comprehension scope can shadow same-named enclosing locals.
+    Emitted emitComprehension(ScopeNode* scope, Expr const* e) {
+        if (e->isGenExp) return emitGeneratorExpression(scope, e);
+        SKind resultKind = e->kind == ExprKind::ListComp ? SKind::List :
+                           e->kind == ExprKind::SetComp ? SKind::Set : SKind::Dict;
+        auto foundScope = compScopes_.find(e);
+        if (foundScope == compScopes_.end()) {
+            diags_.error(e->line, e->col,
+                "internal error: comprehension scope was not prepared");
+            return {"pyrt::Val::none()", SKind::Dynamic};
+        }
+        if (e->compClauses.empty()) {
+            std::string empty = resultKind == SKind::List ? "pyrt::Val::list_({})" :
+                                resultKind == SKind::Set ? "pyrt::Val::set_({})" :
+                                                           "pyrt::Val::dict_({})";
+            return {empty, resultKind};
+        }
+        ScopeNode* compScope = foundScope->second;
+        std::string accT = nextTmp();
+        std::ostringstream body;
+        std::string accInit = resultKind == SKind::List ? "pyrt::Val::list_({})" :
+                              resultKind == SKind::Set ? "pyrt::Val::set_({})" :
+                                                         "pyrt::Val::dict_({})";
+        body << ind(1) << "pyrt::Val " << accT << " = " << accInit << ";\n";
+
+        auto emitHoisted = [&](ScopeNode* hoistScope,
+                               std::vector<Stmt> const& hoisted, int indent) {
+            for (auto const& stmt : hoisted) emitStmt(hoistScope, stmt, body, indent);
+        };
+        auto isRangeFast = [](CompClause const& clause) {
+            return !clause.isAsync && clause.nestedTargets.empty() &&
+                   clause.targets.size() == 1 && clause.iter &&
+                   clause.iter->kind == ExprKind::Call && clause.iter->lhs &&
+                   clause.iter->lhs->kind == ExprKind::Name &&
+                   clause.iter->lhs->strVal == "range" &&
+                   clause.iter->args.size() >= 1 && clause.iter->args.size() <= 3 &&
+                   std::all_of(clause.iter->args.begin(), clause.iter->args.end(),
+                       [](CallArg const& arg) {
+                           return arg.keyword.empty() && !arg.isStarArgs && !arg.isStarKwargs;
+                       });
+        };
+        auto emitRangeBounds = [&](ScopeNode* iterScope, CompClause const& clause,
+                                   int indent, std::string& loT,
+                                   std::string& hiT, std::string& stepT) {
+            std::vector<std::string> rawArgs;
+            for (auto const& arg : clause.iter->args) {
+                Emitted value = emitExpr(iterScope, arg.value.get());
+                std::string raw = nextTmp();
+                body << ind(indent) << "pyrt::Val " << raw << " = "
+                     << toVal(value) << ";\n";
+                rawArgs.push_back(raw);
+            }
+            loT = nextTmp();
+            hiT = nextTmp();
+            stepT = nextTmp();
+            std::string loExpr = "pyrt::BigInt::fromI64(0)";
+            std::string hiExpr;
+            std::string stepExpr = "pyrt::BigInt::fromI64(1)";
+            if (rawArgs.size() == 1) {
+                hiExpr = "pyrt::rangeIndex(" + rawArgs[0] + ")";
+            } else if (rawArgs.size() == 2) {
+                loExpr = "pyrt::rangeIndex(" + rawArgs[0] + ")";
+                hiExpr = "pyrt::rangeIndex(" + rawArgs[1] + ")";
+            } else {
+                loExpr = "pyrt::rangeIndex(" + rawArgs[0] + ")";
+                hiExpr = "pyrt::rangeIndex(" + rawArgs[1] + ")";
+                stepExpr = "pyrt::rangeIndex(" + rawArgs[2] + ")";
+            }
+            body << ind(indent) << "pyrt::BigInt " << loT << " = " << loExpr << ";\n";
+            body << ind(indent) << "pyrt::BigInt " << hiT << " = " << hiExpr << ";\n";
+            body << ind(indent) << "pyrt::BigInt " << stepT << " = " << stepExpr << ";\n";
+            body << ind(indent) << "if (" << stepT
+                 << ".isZero()) pyrt::pyError(\"ValueError: range() arg 3 must not be zero\");\n";
+        };
+
+        // Evaluate the leftmost iterable and acquire its iterator before
+        // declaring target locals. This preserves both Python's timing and
+        // the enclosing binding when a target has the same spelling as a
+        // name used by the outer iterable (for example `[x for x in x]`).
+        CompClause const& outerClause = e->compClauses.front();
+        bool const outerRangeFast = isRangeFast(outerClause);
+        std::string outerIterT;
+        std::string outerRangeLoT, outerRangeHiT, outerRangeStepT;
+        if (outerRangeFast) {
+            emitHoisted(scope, outerClause.iterHoisted, 1);
+            emitRangeBounds(scope, outerClause, 1,
+                            outerRangeLoT, outerRangeHiT, outerRangeStepT);
+        } else {
+            emitHoisted(scope, outerClause.iterHoisted, 1);
+            Emitted iterable = emitExpr(scope, outerClause.iter.get());
+            std::string outerIterableT = nextTmp();
+            outerIterT = nextTmp();
+            body << ind(1) << "pyrt::Val " << outerIterableT << " = "
+                 << toVal(iterable) << ";\n";
+            body << ind(1) << "pyrt::Val " << outerIterT << " = pyrt::"
+                 << (outerClause.isAsync ? "asyncIterBuiltin(" : "iterBuiltin(")
+                 << outerIterableT << ");\n";
+        }
+
+        // These declarations are physically after the outer iterable setup
+        // so their C++ names cannot shadow enclosing variables during that
+        // expression's evaluation. Boxed targets are needed when a nested
+        // lambda closes over a comprehension variable.
+        std::unordered_set<std::string> declared;
+        for (auto const& name : compScope->locals) {
+            if (compScope->nestedFuncScope.count(name)) {
+                if (compScope->nestedFuncScope.at(name)->directStmt)
+                    body << ind(1) << "pyrt::Closure " << vid(name)
+                         << " = pyrt::Closure::make();\n";
+                continue;
+            }
+            declareIfNeeded(compScope, name, body, 1, declared);
+        }
+
+        std::function<void(std::size_t, int)> emitClause;
+        emitClause = [&](std::size_t idx, int indent) {
+            if (idx == e->compClauses.size()) {
+                emitHoisted(compScope, e->elementHoisted, indent);
+                bool dictSpread = resultKind == SKind::Dict && e->compElement &&
+                                  e->compElement->kind == ExprKind::Starred &&
+                                  e->compElement->op == "**" && !e->compDictValue;
+                bool iterableSpread = resultKind != SKind::Dict && e->compElement &&
+                                      e->compElement->kind == ExprKind::Starred &&
+                                      e->compElement->op == "*";
+                if (dictSpread) {
+                    // PEP 798: `{**mapping for mapping in mappings}` merges
+                    // each mapping at the comprehension's innermost point;
+                    // later repeated keys overwrite earlier values, just as
+                    // in an ordinary `{**a, **b}` display.
+                    Emitted mappingE = emitExpr(compScope, e->compElement->lhs.get());
+                    body << ind(indent) << "pyrt::dictMergeInto(*" << accT << ".dict, "
+                         << toVal(mappingE) << ");\n";
+                } else if (iterableSpread) {
+                    // PEP 798 starred results splice the expression's items
+                    // into the result container on this innermost pass.
+                    Emitted iterE = emitExpr(compScope, e->compElement->lhs.get());
+                    std::string expandedT = nextTmp(), itemT = nextTmp();
+                    body << ind(indent) << "pyrt::ValList " << expandedT
+                         << " = pyrt::iterableToList(" << toVal(iterE) << ");\n";
+                    body << ind(indent) << "for (auto& " << itemT << " : "
+                         << expandedT << ") {\n";
+                    if (resultKind == SKind::Set) {
+                        body << ind(indent + 1) << accT << ".dict->set(" << itemT
+                             << ", pyrt::Val::none());\n";
+                    } else {
+                        body << ind(indent + 1) << accT << ".list->push_back(" << itemT << ");\n";
+                    }
+                    body << ind(indent) << "}\n";
+                } else {
+                    Emitted elemE = emitExpr(compScope, e->compElement.get());
+                    if (resultKind == SKind::Dict) {
+                        emitHoisted(compScope, e->dictValueHoisted, indent);
+                        Emitted valE = emitExpr(compScope, e->compDictValue.get());
+                        body << ind(indent) << accT << ".dict->set(" << toVal(elemE)
+                             << ", " << toVal(valE) << ");\n";
+                    } else if (resultKind == SKind::Set) {
+                        body << ind(indent) << accT << ".dict->set(" << toVal(elemE)
+                             << ", pyrt::Val::none());\n";
+                    } else {
+                        body << ind(indent) << accT << ".list->push_back(" << toVal(elemE)
+                             << ");\n";
+                    }
+                }
+                return;
+            }
+
+            CompClause const& clause = e->compClauses[idx];
+            std::string var = clause.targets.empty() ? std::string() : vid(clause.targets[0]);
+            bool const rangeFast = isRangeFast(clause);
+
+            // The filters and everything they contain run in the implicit
+            // comprehension scope, including on the first clause.
+            std::function<void(std::size_t, int)> emitIfsThenRecurse;
+            emitIfsThenRecurse = [&](std::size_t ci, int filterIndent) {
+                if (ci == clause.conditions.size()) {
+                    emitClause(idx + 1, filterIndent);
+                    return;
+                }
+                if (ci < clause.condHoisted.size())
+                    emitHoisted(compScope, clause.condHoisted[ci], filterIndent);
+                Emitted condition = emitExpr(compScope, clause.conditions[ci].get());
+                body << ind(filterIndent) << "if (" << truthyExpr(condition) << ") {\n";
+                emitIfsThenRecurse(ci + 1, filterIndent + 1);
+                body << ind(filterIndent) << "}\n";
+            };
+
+            if (rangeFast) {
+                std::string loT, hiT, stepT;
+                if (idx == 0) {
+                    loT = outerRangeLoT;
+                    hiT = outerRangeHiT;
+                    stepT = outerRangeStepT;
+                } else {
+                    emitHoisted(compScope, clause.iterHoisted, indent);
+                }
+                body << ind(indent) << "{\n";
+                if (idx != 0)
+                    emitRangeBounds(compScope, clause, indent + 1, loT, hiT, stepT);
+                std::string iT = nextTmp();
+                body << ind(indent + 1) << "for (pyrt::BigInt " << iT << " = " << loT
+                     << "; pyrt::rangeHasNext(" << iT << ", " << hiT << ", " << stepT
+                     << "); " << iT << " = pyrt::BigInt::add(" << iT << ", " << stepT
+                     << ")) {\n";
+                body << ind(indent + 2) << var << " = pyrt::Val::bigint_(" << iT << ");\n";
+                markBound(compScope, clause.targets[0], body, indent + 2);
+                emitIfsThenRecurse(0, indent + 2);
+                body << ind(indent + 1) << "}\n";
+                body << ind(indent) << "}\n";
+                return;
+            }
+
+            if (idx != 0)
+                emitHoisted(compScope, clause.iterHoisted, indent);
+            body << ind(indent) << "{\n";
+            std::string iterT;
+            if (idx == 0) {
+                // `outerIterT` is already an iterator (or async iterator),
+                // acquired before comprehension-local declarations.
+                iterT = outerIterT;
+            } else {
+                Emitted iterable = emitExpr(compScope, clause.iter.get());
+                iterT = nextTmp();
+                body << ind(indent + 1) << "pyrt::Val " << iterT << " = "
+                     << toVal(iterable) << ";\n";
+            }
+
+            auto bindTargets = [&](std::string const& itemExpr, int targetIndent) {
+                if (!clause.nestedTargets.empty()) {
+                    if (clause.nestedTargets.size() == 1) {
+                        emitAssignTargetDestructure(compScope,
+                            clause.nestedTargets.front(), itemExpr, body, targetIndent);
+                    } else {
+                        std::string valueT = nextTmp();
+                        body << ind(targetIndent) << "pyrt::Val " << valueT << " = "
+                             << itemExpr << ";\n";
+                        AssignTarget wrapper;
+                        wrapper.isTuple = true;
+                        wrapper.items = cloneAssignTargets(clause.nestedTargets);
+                        emitAssignTargetDestructure(compScope, wrapper, valueT, body, targetIndent);
+                    }
+                } else if (clause.targets.size() == 1) {
+                    body << ind(targetIndent) << var << " = " << itemExpr << ";\n";
+                    markBound(compScope, clause.targets[0], body, targetIndent);
+                } else {
+                    std::string valueT = nextTmp(), valuesT = nextTmp();
+                    body << ind(targetIndent) << "pyrt::Val " << valueT << " = "
+                         << itemExpr << ";\n";
+                    body << ind(targetIndent) << "pyrt::ValList " << valuesT
+                         << " = pyrt::unpackExact(" << valueT << ", "
+                         << clause.targets.size() << ");\n";
+                    for (std::size_t i = 0; i < clause.targets.size(); ++i) {
+                        body << ind(targetIndent) << vid(clause.targets[i]) << " = "
+                             << valuesT << "[" << i << "];\n";
+                        markBound(compScope, clause.targets[i], body, targetIndent);
+                    }
+                }
+            };
+
+            if (clause.isAsync) {
+                std::string asyncIterT;
+                if (idx == 0) {
+                    asyncIterT = iterT;
+                } else {
+                    asyncIterT = nextTmp();
+                    body << ind(indent + 1) << "pyrt::Val " << asyncIterT
+                         << " = pyrt::asyncIterBuiltin(" << iterT << ");\n";
+                }
+                std::string itemT = nextTmp(), exT = nextTmp();
                 body << ind(indent + 1) << "while (true) {\n";
                 body << ind(indent + 2) << "pyrt::Val " << itemT << ";\n";
-                body << ind(indent + 2) << "try { " << itemT << " = pyrt::asyncNextBuiltin(" << asyncIterT << "); } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopAsyncIteration\") break; throw; }\n";
+                body << ind(indent + 2) << "try { " << itemT << " = pyrt::asyncNextBuiltin("
+                     << asyncIterT << "); } catch (pyrt::PyException const& " << exT
+                     << ") { if (" << exT << ".type == \"StopAsyncIteration\") break; throw; }\n";
                 bindTargets(itemT, indent + 2);
                 emitIfsThenRecurse(0, indent + 2);
                 body << ind(indent + 1) << "}\n";
@@ -3359,12 +5019,22 @@ private:
                 return;
             }
 
-            std::string iterObjT = nextTmp(), nvT = nextTmp(), exT = nextTmp();
-            body << ind(indent + 1) << "pyrt::Val " << iterObjT << " = pyrt::iterBuiltin(" << iterT << ");\n";
+            std::string iterObjT;
+            if (idx == 0) {
+                iterObjT = iterT;
+            } else {
+                iterObjT = nextTmp();
+                body << ind(indent + 1) << "pyrt::Val " << iterObjT
+                     << " = pyrt::iterBuiltin(" << iterT << ");\n";
+            }
+            std::string itemT = nextTmp(), exT = nextTmp();
             body << ind(indent + 1) << "while (true) {\n";
-            body << ind(indent + 2) << "pyrt::Val " << nvT << ";\n";
-            body << ind(indent + 2) << "try { " << nvT << " = pyrt::nextBuiltin(" << iterObjT << "); } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopIteration\") break; throw; }\n";
-            bindTargets(nvT, indent + 2);
+            body << ind(indent + 2) << "pyrt::Val " << itemT << ";\n";
+            body << ind(indent + 2) << "try { " << itemT << " = pyrt::nextBuiltin("
+                 << iterObjT << "); } catch (pyrt::PyException const& " << exT
+                 << ") { if (pyrt::excIsA(" << exT
+                 << ".type, \"StopIteration\")) break; throw; }\n";
+            bindTargets(itemT, indent + 2);
             emitIfsThenRecurse(0, indent + 2);
             body << ind(indent + 1) << "}\n";
             body << ind(indent) << "}\n";
@@ -3372,7 +5042,6 @@ private:
 
         emitClause(0, 1);
         body << ind(1) << "return " << accT << ";\n";
-
         std::string code = "([&]() -> pyrt::Val {\n" + body.str() + ind(0) + "})()";
         return {code, resultKind};
     }
@@ -3388,10 +5057,11 @@ private:
             Emitted v = emitExpr(scope, part.expr.get());
             std::string valCode = toVal(v);
             if (part.conv == 'r') valCode = "pyrt::Val::str(pyrt::toRepr(" + valCode + "))";
-            if (!part.formatSpec.empty()) {
-                code += " + pyrt::applyFormatSpec(" + valCode + ", " + cppStringLiteral(part.formatSpec) + ")";
-            } else if (part.conv == 'r') {
-                code += " + pyrt::toStr(" + valCode + ")";
+            if (part.formatExpr || !part.formatSpec.empty()) {
+                std::string formatCode = part.formatExpr
+                    ? emitFString(scope, part.formatExpr.get())
+                    : cppStringLiteral(part.formatSpec);
+                code += " + pyrt::applyFormatSpec(" + valCode + ", " + formatCode + ")";
             } else {
                 code += " + pyrt::toStr(" + valCode + ")";
             }
@@ -3400,17 +5070,80 @@ private:
         return code;
     }
 
-    Emitted emitSubscript(ScopeNode* scope, Expr const* e) {
-        Emitted base = emitExpr(scope, e->lhs.get());
-        std::string baseVal = toVal(base);
-        if (e->isSlice) {
-            std::string a = e->sliceStart ? toVal(emitExpr(scope, e->sliceStart.get())) : "pyrt::Val::none()";
-            std::string b = e->sliceStop ? toVal(emitExpr(scope, e->sliceStop.get())) : "pyrt::Val::none()";
-            std::string c = e->sliceStep ? toVal(emitExpr(scope, e->sliceStep.get())) : "pyrt::Val::none()";
-            return {"pyrt::sliceVal(" + baseVal + ", " + a + ", " + b + ", " + c + ")", SKind::Dynamic};
+    std::string emitTemplate(ScopeNode* scope, Expr const* e) {
+        std::string stringsName = nextTmp();
+        std::string interpolationsName = nextTmp();
+        std::string literalName = nextTmp();
+        std::string code = "([&]() -> pyrt::Val {\n";
+        code += "    pyrt::ValList " + stringsName + ";\n";
+        code += "    pyrt::ValList " + interpolationsName + ";\n";
+        code += "    std::string " + literalName + ";\n";
+        for (auto const& part : e->fstringParts) {
+            if (!part.isExpr) {
+                code += "    " + literalName + " += " + cppStringLiteral(part.literal) + ";\n";
+                continue;
+            }
+            if (part.isDebug) code += "    " + literalName + " += " + cppStringLiteral(part.debugText) + ";\n";
+            code += "    " + stringsName + ".push_back(pyrt::Val::str(std::move(" + literalName + ")));\n";
+            code += "    " + literalName + ".clear();\n";
+            std::string valueName = nextTmp();
+            code += "    pyrt::Val " + valueName + " = " + toVal(emitExpr(scope, part.expr.get())) + ";\n";
+            std::string formatName = nextTmp();
+            std::string formatCode = part.formatExpr
+                ? emitFString(scope, part.formatExpr.get())
+                : cppStringLiteral(part.formatSpec);
+            code += "    std::string " + formatName + " = " + formatCode + ";\n";
+            std::string conversionCode = part.conv
+                ? cppStringLiteral(std::string(1, part.conv))
+                : "std::string()";
+            code += "    " + interpolationsName + ".push_back(pyrt::makeInterpolation(std::move(" + valueName + "), " +
+                    cppStringLiteral(part.expressionText) + ", " + conversionCode + ", std::move(" + formatName + ")));\n";
         }
+        code += "    " + stringsName + ".push_back(pyrt::Val::str(std::move(" + literalName + ")));\n";
+        code += "    return pyrt::makeTemplate(std::move(" + stringsName + "), std::move(" + interpolationsName + "));\n";
+        code += "})()";
+        return code;
+    }
+
+    Emitted emitSliceObject(ScopeNode* scope, Expr const* e) {
+        // The brace-initialized ValList evaluates its three components in
+        // Python order (start, stop, step) and retains the actual bounds for
+        // a user-defined __getitem__ receiving an extended slice tuple.
+        auto emitPart = [&](Expr const* part) {
+            return part ? toVal(emitExpr(scope, part)) : std::string("pyrt::Val::none()");
+        };
+        return {"pyrt::Val::slice_({" + emitPart(e->sliceStart.get()) + ", " +
+                emitPart(e->sliceStop.get()) + ", " + emitPart(e->sliceStep.get()) + "})", SKind::Dynamic};
+    }
+
+    Emitted emitSubscript(ScopeNode* scope, Expr const* e) {
+        // C++ does not impose Python's left-to-right evaluation order on
+        // function arguments. Materialize every operand in an IIFE so the
+        // container is evaluated before the index, and slice bounds are
+        // evaluated start/stop/step in order. This is especially important
+        // for starred index tuples: iterable expansion can itself call user
+        // code and must happen only after the subscript receiver is ready.
+        std::string baseTmp = nextTmp();
+        Emitted base = emitExpr(scope, e->lhs.get());
+        std::string code = "([&]() -> pyrt::Val { pyrt::Val " + baseTmp + " = " + toVal(base) + "; ";
+        if (e->isSlice) {
+            std::string names[3];
+            Expr const* parts[3] = {e->sliceStart.get(), e->sliceStop.get(), e->sliceStep.get()};
+            for (int i = 0; i < 3; ++i) {
+                names[i] = nextTmp();
+                std::string value = parts[i] ? toVal(emitExpr(scope, parts[i])) : "pyrt::Val::none()";
+                code += "pyrt::Val " + names[i] + " = " + value + "; ";
+            }
+            std::string sliceTmp = nextTmp();
+            code += "pyrt::Val " + sliceTmp + " = pyrt::Val::slice_({" + names[0] + ", " + names[1] + ", " + names[2] + "}); ";
+            code += "return pyrt::getItem(" + baseTmp + ", " + sliceTmp + "); })()";
+            return {code, SKind::Dynamic};
+        }
+        std::string indexTmp = nextTmp();
         Emitted idx = emitExpr(scope, e->rhs.get());
-        return {"pyrt::getItem(" + baseVal + ", " + toVal(idx) + ")", SKind::Dynamic};
+        code += "pyrt::Val " + indexTmp + " = " + toVal(idx) + "; ";
+        code += "return pyrt::getItem(" + baseTmp + ", " + indexTmp + "); })()";
+        return {code, SKind::Dynamic};
     }
 
     // Builds (posArgs vector code, kwArgs vector code) for a call argument list.
@@ -3474,6 +5207,41 @@ private:
     }
 
     Emitted emitCall(ScopeNode* scope, Expr const* e) {
+        if (ctypesShimRequested_ && e->lhs && e->lhs->kind == ExprKind::Name &&
+            e->lhs->strVal == "__pytocppiler_ctypes_signature_marker__") {
+            if (e->args.size() != 3 || !e->args[0].value || !e->args[1].value || !e->args[2].value ||
+                e->args[0].value->kind != ExprKind::StrLit || e->args[1].value->kind != ExprKind::StrLit ||
+                e->args[2].value->kind != ExprKind::StrLit) {
+                diags_.error(e->line, e->col, "internal ctypes signature marker is malformed");
+                return {"pyrt::Val::none()", SKind::Dynamic};
+            }
+            std::string const& libraryBinding = e->args[0].value->strVal;
+            std::string const& symbol = e->args[1].value->strVal;
+            std::string const& field = e->args[2].value->strVal;
+            std::string marker = field == "argtypes" ? "markArgtypesDeclared" :
+                                 field == "restype" ? "markRestypeDeclared" : "";
+            if (marker.empty()) {
+                diags_.error(e->line, e->col, "internal ctypes signature marker has an unknown field");
+                return {"pyrt::Val::none()", SKind::Dynamic};
+            }
+            return {"([&]() -> pyrt::Val { pyrt::ffi::" + marker + "(" + cppStringLiteral(libraryBinding) +
+                    ", " + cppStringLiteral(symbol) + "); return pyrt::Val::none(); }())", SKind::Dynamic};
+        }
+        if (ctypesShimRequested_ && e->lhs && e->lhs->kind == ExprKind::Name &&
+            ctypesLoaderNames_.count(e->lhs->strVal)) {
+            if (e->args.size() != 1 || !e->args[0].keyword.empty() || e->args[0].isStarArgs || e->args[0].isStarKwargs) {
+                diags_.error(e->line, e->col, "initial ctypes support requires CDLL/WinDLL(path) with exactly one positional argument");
+                return {"pyrt::Val::none()", SKind::Dynamic};
+            }
+            Emitted pathValue = emitExpr(scope, e->args[0].value.get());
+            std::string pathVal = nextTmp();
+            std::string pathText = nextTmp();
+            std::string code = "([&]() -> pyrt::Val { pyrt::Val " + pathVal + " = " + toVal(pathValue) + "; "
+                "if (" + pathVal + ".k != pyrt::K::Str) pyrt::pyError(\"TypeError: ctypes library path must be a string\"); "
+                "std::string " + pathText + " = *" + pathVal + ".s; pyrt::ffi::loadLibrary(" + pathText + "); "
+                "return pyrt::Val::str(std::move(" + pathText + ")); }())";
+            return {code, SKind::Str};
+        }
         // `SomeExc(a, b, ...)` constructed as an ordinary VALUE expression
         // (as opposed to immediately `raise`d - `emitRaise` intercepts
         // that shape earlier, before ever reaching general expression
@@ -3624,6 +5392,7 @@ private:
         while (s) {
             if (s->nestedFuncScope.count(nm)) {
                 ScopeNode* target = s->nestedFuncScope.at(nm);
+                bool checkFunctionBinding = isPlainTopLevelFunction(s, nm);
                 if (s == root_ && target->topLevelStmt && target->fastEligible) {
                     bool allPositional = true;
                     for (auto& a : e->args) if (!a.keyword.empty() || a.isStarArgs || a.isStarKwargs) { allPositional = false; break; }
@@ -3638,6 +5407,7 @@ private:
                             std::string call = fid(nm) + (rawSelfCall ? "_i64(" : "_fast(");
                             for (std::size_t i = 0; i < argEv.size(); ++i) { if (i) call += ", "; call += argEv[i].code; }
                             call += ")";
+                            if (checkFunctionBinding) call = guardTopLevelFunctionRead(nm, call);
                             return {call, target->fastReturnKind};
                         }
                         // Doesn't match the proven native shape after all (shouldn't
@@ -3646,7 +5416,9 @@ private:
                         std::string pos = "std::vector<pyrt::Val>{";
                         for (std::size_t i = 0; i < argEv.size(); ++i) { if (i) pos += ", "; pos += toVal(argEv[i]); }
                         pos += "}";
-                        return {fid(nm) + "(" + pos + ", std::vector<std::pair<std::string,pyrt::Val>>{})", SKind::Dynamic};
+                        std::string call = fid(nm) + "(" + pos + ", std::vector<std::pair<std::string,pyrt::Val>>{})";
+                        if (checkFunctionBinding) call = guardTopLevelFunctionRead(nm, call);
+                        return {call, SKind::Dynamic};
                     }
                 }
                 // A def that's actually emitted as a plain top-level C++
@@ -3657,12 +5429,18 @@ private:
                 // is only ever emitted as a local std::function closure
                 // variable (emitNestedFunctionDef), exactly like a def
                 // nested inside another function.
-                std::string callee = (s == root_ && target->topLevelStmt) ? fid(nm) : ("(" + vid(nm) + ")");
+                std::string callee = (s == root_ && target->topLevelStmt) ? fid(nm) : ("(" + checkedRead(s, nm) + ")");
                 bool hasSpread = false;
                 for (auto& a : e->args) if (a.isStarArgs || a.isStarKwargs) { hasSpread = true; break; }
-                if (hasSpread) return emitCallWithSpread(scope, callee, e->args);
+                if (hasSpread) {
+                    Emitted result = emitCallWithSpread(scope, callee, e->args);
+                    if (checkFunctionBinding) result.code = guardTopLevelFunctionRead(nm, result.code);
+                    return result;
+                }
                 auto [pos, kw] = buildArgLists(scope, e->args);
-                return {callee + "(" + pos + ", " + kw + ")", SKind::Dynamic};
+                std::string call = callee + "(" + pos + ", " + kw + ")";
+                if (checkFunctionBinding) call = guardTopLevelFunctionRead(nm, call);
+                return {call, SKind::Dynamic};
             }
             if (s->locals.count(nm)) {
                 // `nm` is a plain variable, not a statically-known `def` -
@@ -4465,7 +6243,164 @@ private:
                callExpr->args[0].value->kind == ExprKind::Name && classNames_.count(callExpr->args[0].value->strVal);
     }
 
+    bool isRootCtypesLibraryBinding(ScopeNode* scope, std::string const& name) {
+        for (ScopeNode* current = scope; current; current = current->parent) {
+            if (current->globalDecls.count(name)) return root_ && root_->locals.count(name);
+            if (current->nonlocalDecls.count(name)) return false;
+            if (current->locals.count(name) || current->params.count(name)) return current == root_;
+        }
+        return false;
+    }
+
+    Emitted emitCtypesCall(ScopeNode* scope, Expr const* e, CtypesFunctionSpec const& spec) {
+        if (!spec.hasArgumentTypes) {
+            diags_.error(e->line, e->col, std::format("ctypes function '{}.{}' needs a literal argtypes declaration before it is called", spec.libraryVariable, spec.symbol));
+            return {"pyrt::Val::none()", SKind::Dynamic};
+        }
+
+        if (rawIntMode_) {
+            auto nativeFunction = rawIntFFIFunctionParams_.find(ctypesFunctionKey(spec.libraryVariable, spec.symbol));
+            bool directCIntShape = spec.returnType == CtypesValueType::CInt &&
+                                   e->args.size() == spec.argumentTypes.size() &&
+                                   nativeFunction != rawIntFFIFunctionParams_.end();
+            std::string argumentList;
+            for (std::size_t i = 0; i < e->args.size(); ++i) {
+                CallArg const& arg = e->args[i];
+                if (!arg.keyword.empty() || arg.isStarArgs || arg.isStarKwargs ||
+                    spec.argumentTypes[i] != CtypesValueType::CInt) directCIntShape = false;
+                Emitted value = emitExpr(scope, arg.value.get());
+                if (value.kind != SKind::Int && value.kind != SKind::Bool) directCIntShape = false;
+                if (i) argumentList += ", ";
+                argumentList += "pyrt::ffi::toCIntI64(" + value.code + ")";
+            }
+            if (directCIntShape) {
+                return {"static_cast<std::int64_t>(" + nativeFunction->second + "(" + argumentList + "))", SKind::Int};
+            }
+            diags_.error(e->line, e->col, "internal: raw-int FFI specialization only supports direct c_int signatures");
+            return {"0", SKind::Int};
+        }
+
+        bool directShape = e->args.size() == spec.argumentTypes.size();
+        for (auto const& arg : e->args)
+            if (!arg.keyword.empty() || arg.isStarArgs || arg.isStarKwargs) directShape = false;
+
+        // Attribute lookup (including symbol resolution) precedes argument
+        // evaluation in Python. The library itself is retained by the
+        // process-wide cache, so this local only checks that the binding
+        // wasn't replaced with some unrelated value after compilation.
+        std::string code = "([&]() -> pyrt::Val { ";
+        std::string receiver = nextTmp();
+        Emitted receiverExpr = emitExpr(scope, e->lhs.get());
+        code += "pyrt::Val " + receiver + " = " + toVal(receiverExpr) + "; ";
+        code += "if (" + receiver + ".k != pyrt::K::Str || *" + receiver + ".s != " + cppStringLiteral(spec.libraryPath) + ") "
+                "pyrt::pyError(\"RuntimeError: ctypes library binding changed after compilation\"); ";
+
+        std::string functionType = nextTmp();
+        std::string function = nextTmp();
+        code += "using " + functionType + " = pyrt::ffi::Cdecl<" + ctypesCppType(spec.returnType);
+        for (CtypesValueType type : spec.argumentTypes) code += ", " + ctypesCppType(type);
+        code += ">; static " + functionType + " " + function + " = pyrt::ffi::resolve<" + functionType + ">(" +
+                cppStringLiteral(spec.libraryPath) + ", " + cppStringLiteral(spec.symbol) + "); ";
+        std::string signatureState = nextTmp();
+        code += "static auto " + signatureState + " = pyrt::ffi::signatureDeclarationState(" +
+                cppStringLiteral(spec.libraryVariable) + ", " + cppStringLiteral(spec.symbol) + "); ";
+        code += "if (!pyrt::ffi::signatureReady(*" + signatureState + ", " +
+                (spec.hasReturnType ? "true" : "false") + ")) "
+                "pyrt::pyError(\"TypeError: ctypes signature for '" + spec.libraryVariable + "." + spec.symbol +
+                "' has not been assigned yet\"); ";
+
+        auto convertArgument = [](CtypesValueType type, std::string const& value, std::size_t oneBasedIndex) {
+            std::string conversion;
+            switch (type) {
+                case CtypesValueType::CInt: conversion = "pyrt::ffi::toCInt(" + value + ")"; break;
+                case CtypesValueType::CDouble: conversion = "pyrt::ffi::toCDouble(" + value + ")"; break;
+                case CtypesValueType::CBool: conversion = "pyrt::ffi::toCBool(" + value + ")"; break;
+                case CtypesValueType::CCharP: conversion = "pyrt::ffi::toCCharP(" + value + ")"; break;
+                case CtypesValueType::Void: conversion = "0"; break;
+            }
+            return "pyrt::ffi::checkedArgument(" + std::to_string(oneBasedIndex) +
+                   ", [&]() { return " + conversion + "; })";
+        };
+        auto wrapReturn = [&](std::string const& result) {
+            switch (spec.returnType) {
+                case CtypesValueType::CInt:
+                    return "pyrt::Val::integer(static_cast<std::int64_t>(" + result + "))";
+                case CtypesValueType::CDouble:
+                    return "pyrt::Val::floating(" + result + ")";
+                case CtypesValueType::CBool:
+                    return "pyrt::Val::boolean(" + result + ")";
+                case CtypesValueType::CCharP:
+                    return "(" + result + " ? pyrt::Val::bytes_(std::string(" + result + ")) : pyrt::Val::none())";
+                case CtypesValueType::Void:
+                    return std::string("pyrt::Val::none()");
+            }
+            return std::string("pyrt::Val::none()");
+        };
+        auto makeNativeCall = [&](std::vector<std::string> const& convertedArgs) {
+            std::string argumentList;
+            for (std::size_t i = 0; i < convertedArgs.size(); ++i) {
+                if (i) argumentList += ", ";
+                argumentList += convertedArgs[i];
+            }
+            if (spec.returnType == CtypesValueType::Void)
+                return function + "(" + argumentList + "); return pyrt::Val::none(); ";
+            std::string result = nextTmp();
+            return "auto " + result + " = " + function + "(" + argumentList + "); return " + wrapReturn(result) + "; ";
+        };
+
+        if (directShape) {
+            std::vector<std::string> convertedArgs;
+            convertedArgs.reserve(e->args.size());
+            for (std::size_t i = 0; i < e->args.size(); ++i) {
+                Emitted argument = emitExpr(scope, e->args[i].value.get());
+                std::string valueName = nextTmp();
+                code += "pyrt::Val " + valueName + " = " + toVal(argument) + "; ";
+                convertedArgs.push_back(convertArgument(spec.argumentTypes[i], valueName, i + 1));
+            }
+            code += makeNativeCall(convertedArgs) + "}())";
+            return {code, SKind::Dynamic};
+        }
+
+        // A call with *args/**kwargs, keywords, or a statically different
+        // argument count takes the generic Python-call path. That preserves
+        // runtime evaluation/dispatch semantics and lets a dynamic *args
+        // value match the declared ABI. It enforces ctypes' minimum count,
+        // applies default scalar validation to extra values, then calls the
+        // fixed-arity typed thunk; variadic native functions still need libffi.
+        std::string callArgs = nextTmp();
+        std::string callKwargs = nextTmp();
+        std::string callable = nextTmp();
+        code += "pyrt::Val " + callable + " = pyrt::Val::func_([](std::vector<pyrt::Val> " + callArgs +
+                ", std::vector<std::pair<std::string, pyrt::Val>> " + callKwargs + ") -> pyrt::Val { ";
+        code += "if (!" + callKwargs + ".empty()) pyrt::pyError(\"TypeError: ctypes function does not accept keyword arguments\"); ";
+        code += "if (" + callArgs + ".size() < " + std::to_string(spec.argumentTypes.size()) + ") "
+                "pyrt::pyError(std::format(\"TypeError: this function takes at least {} arguments ({} given)\", " +
+                std::to_string(spec.argumentTypes.size()) + ", " + callArgs + ".size())); ";
+        std::string extraIndex = nextTmp();
+        code += "for (std::size_t " + extraIndex + " = " + std::to_string(spec.argumentTypes.size()) + "; " +
+                extraIndex + " < " + callArgs + ".size(); ++" + extraIndex + ") "
+                "pyrt::ffi::checkedArgument(" + extraIndex + " + 1, [&]() { return pyrt::ffi::validateDefaultArgument(" +
+                callArgs + "[" + extraIndex + "]); }); ";
+        std::vector<std::string> convertedArgs;
+        convertedArgs.reserve(spec.argumentTypes.size());
+        for (std::size_t i = 0; i < spec.argumentTypes.size(); ++i)
+            convertedArgs.push_back(convertArgument(spec.argumentTypes[i], callArgs + "[" + std::to_string(i) + "]", i + 1));
+        code += makeNativeCall(convertedArgs) + "}); ";
+        Emitted genericCall = emitCallWithSpread(scope, callable, e->args, /*dynamicCallee=*/true);
+        code += "return " + genericCall.code + "; }())";
+        return {code, SKind::Dynamic};
+    }
+
     Emitted emitMethodCall(ScopeNode* scope, Expr const* e) {
+        if (ctypesShimRequested_ && e->lhs && e->lhs->kind == ExprKind::Name &&
+            ctypesLibraries_.count(e->lhs->strVal) && isRootCtypesLibraryBinding(scope, e->lhs->strVal)) {
+            auto spec = ctypesFunctions_.find(ctypesFunctionKey(e->lhs->strVal, e->strVal));
+            if (spec == ctypesFunctions_.end()) {
+                diags_.error(e->line, e->col, std::format("ctypes function '{}.{}' has no recognized argtypes declaration", e->lhs->strVal, e->strVal));
+                return {"pyrt::Val::none()", SKind::Dynamic};
+            }
+            return emitCtypesCall(scope, e, spec->second);
+        }
         // `object.__new__(cls)` - the base-case terminal of every
         // `__new__` override chain (see `super().__new__(cls)`'s own
         // handling just below, and `pyrt::instantiate`'s doc comment for
@@ -4627,6 +6562,160 @@ private:
         for (auto const& s : stmts) emitStmt(scope, s, out, indent);
     }
 
+    enum class FinallyTransfer { Return, Break, Continue };
+    static constexpr int kFinallyFlowReturn = 1;
+    static constexpr int kFinallyFlowBreak = 2;
+    static constexpr int kFinallyFlowContinue = 3;
+
+    std::optional<std::size_t> findFinallyFrame(ScopeNode* scope, FinallyTransfer transfer,
+                                                int targetLoopDepth = 0) const {
+        for (std::size_t i = activeFinallyFrames_.size(); i > 0; --i) {
+            FinallyFrame const& frame = activeFinallyFrames_[i - 1];
+            if (frame.scope != scope) continue;
+            if (transfer == FinallyTransfer::Return || frame.loopDepth >= targetLoopDepth) return i - 1;
+        }
+        return std::nullopt;
+    }
+
+    void emitLoopTransfer(ScopeNode* scope, bool isBreak, std::ostringstream& out, int indent) {
+        auto const frameIndex = findFinallyFrame(scope,
+            isBreak ? FinallyTransfer::Break : FinallyTransfer::Continue, loopDepth_);
+        if (frameIndex) {
+            FinallyFrame const& frame = activeFinallyFrames_[*frameIndex];
+            out << ind(indent) << frame.flowVar << " = "
+                << (isBreak ? kFinallyFlowBreak : kFinallyFlowContinue) << ";\n";
+            out << ind(indent) << frame.targetDepthVar << " = " << loopDepth_ << ";\n";
+            out << ind(indent) << "goto " << frame.exitLabel << ";\n";
+            return;
+        }
+        // A break flag is changed only when the transfer actually takes
+        // effect. A `finally` suite may replace a pending break with a
+        // continue, return, or another break.
+        if (isBreak && !loopElseFlags_.empty() && loopElseFlags_.back().has_value()) {
+            out << ind(indent) << *loopElseFlags_.back() << " = false;\n";
+        }
+        out << ind(indent) << (isBreak ? "break;\n" : "continue;\n");
+    }
+
+    // Emit a direct `yield from` expression as a loop in the enclosing
+    // generator coroutine and return its PEP 380 completion value. The
+    // delegated iterator's StopIteration.value is observed here; ordinary
+    // consumers still treat that exception only as exhaustion.
+    std::string emitYieldFromValue(ScopeNode* scope, Expr const* expr,
+                                   std::ostringstream& out, int indent) {
+        Expr const* y = directYieldFromExpr(expr);
+        if (!y) {
+            diags_.error(expr ? expr->line : 1, expr ? expr->col : 1,
+                "internal error: yield-from value emitter received a non-yield-from expression");
+            return "pyrt::Val::none()";
+        }
+        Emitted iterable = emitExpr(scope, y->lhs.get());
+        std::string resultT = nextTmp(), srcT = nextTmp(), iterT = nextTmp();
+        std::string valueT = nextTmp(), exT = nextTmp();
+        out << ind(indent) << "pyrt::Val " << resultT << " = pyrt::Val::none();\n";
+        out << ind(indent) << "pyrt::Val " << srcT << " = " << toVal(iterable) << ";\n";
+        out << ind(indent) << "pyrt::Val " << iterT << " = pyrt::iterBuiltin(" << srcT << ");\n";
+        out << ind(indent) << "while (true) {\n";
+        out << ind(indent + 1) << "pyrt::Val " << valueT << ";\n";
+        out << ind(indent + 1) << "try { " << valueT << " = pyrt::nextBuiltin(" << iterT << "); } catch (pyrt::PyException const& " << exT << ") {\n";
+        out << ind(indent + 2) << "if (pyrt::excIsA(" << exT << ".type, \"StopIteration\")) {\n";
+        out << ind(indent + 3) << resultT << " = pyrt::getAttr(pyrt::excToVal(" << exT << "), \"value\");\n";
+        out << ind(indent + 3) << "break;\n";
+        out << ind(indent + 2) << "}\n";
+        out << ind(indent + 2) << "throw;\n";
+        out << ind(indent + 1) << "}\n";
+        out << ind(indent + 1) << "co_yield " << valueT << ";\n";
+        out << ind(indent) << "}\n";
+        return resultT;
+    }
+
+    Emitted emitExprWithYieldFrom(ScopeNode* scope, Expr const* expr,
+                                  std::ostringstream& out, int indent) {
+        if (inGeneratorBody_) {
+            if (Expr const* y = directYieldFromExpr(expr))
+                return {emitYieldFromValue(scope, y, out, indent), SKind::Dynamic};
+        }
+        return emitExpr(scope, expr);
+    }
+
+    std::string emitExprValueTempWithYieldFrom(ScopeNode* scope, Expr const* expr,
+                                               std::ostringstream& out, int indent) {
+        if (inGeneratorBody_) {
+            if (Expr const* y = directYieldFromExpr(expr))
+                return emitYieldFromValue(scope, y, out, indent);
+        }
+        return emitExprValueTemp(scope, expr, out, indent);
+    }
+
+    void emitReturnFromFinallyValue(std::string const& value, std::string const& hasValue,
+                                    std::ostringstream& out, int indent) {
+        if (inGeneratorBody_) {
+            out << ind(indent) << "co_return pyrt::GenReturn{" << hasValue << ", " << value << "};\n";
+        } else if (inAsyncGeneratorBody_) {
+            out << ind(indent) << "co_return;\n";
+        } else if (inAsyncBody_) {
+            out << ind(indent) << "co_return " << value << ";\n";
+        } else if (rawIntMode_) {
+            out << ind(indent) << "return " << value << ".asInt();\n";
+        } else if (fastMode_) {
+            if (fastReturnKind_ == SKind::Float)
+                out << ind(indent) << "return " << value << ".asDouble();\n";
+            else if (fastReturnKind_ == SKind::Bool)
+                out << ind(indent) << "return " << value << ".truthy();\n";
+            else
+                out << ind(indent) << "return " << value << ";\n";
+        } else {
+            out << ind(indent) << "return " << value << ";\n";
+        }
+    }
+
+    void emitFinallyFlowDispatch(FinallyFrame const& frame, ScopeNode* scope,
+                                 std::ostringstream& out, int indent) {
+        out << ind(indent) << "if (" << frame.pendingExceptionVar
+            << ") std::rethrow_exception(" << frame.pendingExceptionVar << ");\n";
+
+        if (scope != root_) {
+            out << ind(indent) << "if (" << frame.flowVar << " == " << kFinallyFlowReturn << ") {\n";
+            if (auto outer = findFinallyFrame(scope, FinallyTransfer::Return)) {
+                FinallyFrame const& destination = activeFinallyFrames_[*outer];
+                out << ind(indent + 1) << destination.flowVar << " = " << kFinallyFlowReturn << ";\n";
+                out << ind(indent + 1) << destination.returnValueVar << " = " << frame.returnValueVar << ";\n";
+                out << ind(indent + 1) << destination.returnHasValueVar << " = " << frame.returnHasValueVar << ";\n";
+                out << ind(indent + 1) << "goto " << destination.exitLabel << ";\n";
+            } else {
+                emitReturnFromFinallyValue(frame.returnValueVar, frame.returnHasValueVar, out, indent + 1);
+            }
+            out << ind(indent) << "}\n";
+        }
+
+        auto emitLoopFlow = [&](int flowKind, bool isBreak) {
+            out << ind(indent) << "if (" << frame.flowVar << " == " << flowKind << ") {\n";
+            // Route through any still-active finally suite that lies between
+            // this try-statement and the target loop. The target depth is
+            // stored by the source transfer; an enclosing try whose body
+            // contains a nested loop must not run its finally merely because
+            // that nested loop was exited.
+            for (std::size_t i = activeFinallyFrames_.size(); i > 0; --i) {
+                FinallyFrame const& destination = activeFinallyFrames_[i - 1];
+                if (destination.scope != scope) continue;
+                out << ind(indent + 1) << "if (" << frame.targetDepthVar << " <= "
+                    << destination.loopDepth << ") {\n";
+                out << ind(indent + 2) << destination.flowVar << " = " << flowKind << ";\n";
+                out << ind(indent + 2) << destination.targetDepthVar << " = " << frame.targetDepthVar << ";\n";
+                out << ind(indent + 2) << "goto " << destination.exitLabel << ";\n";
+                out << ind(indent + 1) << "}\n";
+            }
+            if (isBreak && !loopElseFlags_.empty() && loopElseFlags_.back().has_value())
+                out << ind(indent + 1) << *loopElseFlags_.back() << " = false;\n";
+            out << ind(indent + 1) << (isBreak ? "break;\n" : "continue;\n");
+            out << ind(indent) << "}\n";
+        };
+        if (frame.loopDepth > 0) {
+            emitLoopFlow(kFinallyFlowBreak, true);
+            emitLoopFlow(kFinallyFlowContinue, false);
+        }
+    }
+
     std::string ind(int n) { return std::string(static_cast<std::size_t>(n) * 4, ' '); }
 
     void declareIfNeeded(ScopeNode* scope, std::string const& name, std::ostringstream& out, int indent, std::unordered_set<std::string>& declared) {
@@ -4650,22 +6739,41 @@ private:
         std::string attr = (name == "_") ? "[[maybe_unused]] " : "";
         if (scope->boxed.count(name)) out << ind(indent) << attr << "pyrt::Box<" << ty << "> " << vid(name) << "(" << def << ");\n";
         else out << ind(indent) << attr << ty << " " << vid(name) << " = " << def << ";\n";
-        // Companion "has this local actually been assigned yet" flag (see
-        // `ubid`'s own doc comment / `pyrt::requireBound`) - every ordinary
-        // function-local needs one so a read reached before any real
-        // assignment raises `UnboundLocalError` instead of silently seeing
-        // the hoisted default value just declared above. Module-level
-        // globals (`scope == root_`, the `declareIfNeeded(root_, ...)` call
-        // site in `run()`) are deliberately NOT given this treatment here -
-        // a genuinely-too-early read of a module-level global is a
-        // *different* real-Python error entirely (`NameError`, not
-        // `UnboundLocalError` - there's no local/global hoisting distinction
-        // at module scope), a separate, still-open, disclosed gap of its
-        // own (this engine currently just silently returns the hoisted
-        // default there too) that the DOCUMENTATION.md item this change
-        // addresses was specifically about the function-local case, not
-        // this one.
-        if (scope != root_) out << ind(indent) << attr << "bool " << ubid(name) << " = false;\n";
+        // Companion binding flags mirror Python's different failure modes:
+        // function locals use `__ub_<name>`/UnboundLocalError, while module
+        // variables use `pyrt_global_bound_<name>`/NameError. The storage is
+        // hoisted in C++ for every scope, but flags start false and are set
+        // only when the corresponding Python binding statement executes.
+        if (scope == root_) {
+            if (isBoundTracked(scope, name))
+                out << ind(indent) << "[[maybe_unused]] bool " << globalBoundId(name) << " = false;\n";
+        } else if (isBoundTracked(scope, name)) {
+            if (scope->boxed.count(name))
+                out << ind(indent) << attr << "pyrt::Box<bool> " << ubid(name) << "(false);\n";
+            else
+                out << ind(indent) << attr << "bool " << ubid(name) << " = false;\n";
+        }
+    }
+
+    // Emit one Python expression as its own C++ full-expression. Python
+    // requires target components to run in a defined sequence, while C++
+    // does not specify function-argument evaluation order. Assignment and
+    // deletion lowering use this helper to make receiver/index/bound order
+    // explicit instead of embedding effectful expressions in a helper call.
+    std::string emitExprValueTemp(ScopeNode* scope, Expr const* expr, std::ostringstream& out, int indent) {
+        Emitted value = emitExpr(scope, expr);
+        std::string tmp = nextTmp();
+        out << ind(indent) << "pyrt::Val " << tmp << " = " << toVal(value) << ";\n";
+        return tmp;
+    }
+
+    std::string emitOptionalExprValueTemp(ScopeNode* scope, Expr const* expr, std::ostringstream& out, int indent) {
+        return expr ? emitExprValueTemp(scope, expr, out, indent) : "pyrt::Val::none()";
+    }
+
+    void emitTargetHoistedStmts(ScopeNode* scope, std::vector<Stmt> const& hoisted,
+                                std::ostringstream& out, int indent) {
+        for (auto const& stmt : hoisted) emitStmt(scope, stmt, out, indent);
     }
 
     // Recursively destructures `srcValCode` (a C++ expression string
@@ -4676,22 +6784,43 @@ private:
     void emitAssignTargetDestructure(ScopeNode* scope, AssignTarget const& t, std::string const& srcValCode, std::ostringstream& out, int indent) {
         // `item, heap[0] = heap[0], item` / `a.x, b.y = b.y, a.x` - one
         // element of the tuple-unpack is itself a subscript/attribute
-        // store rather than a plain name bind. `srcValCode` has already
-        // been evaluated into a temp by the caller (either the top-level
-        // `Val t = <rhs>;` or one slot of an `unpackExact`/`unpackStar`
-        // result vector), so evaluating the container/object expression
-        // here - AFTER that - still matches CPython's left-to-right
-        // tuple-assignment evaluation order (RHS fully evaluated first,
-        // then each target stored into, left to right).
+        // store rather than a plain name bind. `srcValCode` comes from the
+        // already-evaluated RHS/unpack result; the complex-target branches
+        // below materialize that value before evaluating receiver/index
+        // expressions, preserving Python's left-to-right target order.
+        if (t.isSlice) {
+            std::string valueTmp = nextTmp();
+            out << ind(indent) << "pyrt::Val " << valueTmp << " = " << srcValCode << ";\n";
+            emitTargetHoistedStmts(scope, t.sliceContainerHoisted, out, indent);
+            std::string containerTmp = emitExprValueTemp(scope, t.sliceContainer.get(), out, indent);
+            emitTargetHoistedStmts(scope, t.sliceStartHoisted, out, indent);
+            std::string startTmp = emitOptionalExprValueTemp(scope, t.sliceStart.get(), out, indent);
+            emitTargetHoistedStmts(scope, t.sliceStopHoisted, out, indent);
+            std::string stopTmp = emitOptionalExprValueTemp(scope, t.sliceStop.get(), out, indent);
+            emitTargetHoistedStmts(scope, t.sliceStepHoisted, out, indent);
+            std::string stepTmp = emitOptionalExprValueTemp(scope, t.sliceStep.get(), out, indent);
+            out << ind(indent) << "pyrt::setSliceVal(" << containerTmp << ", " << startTmp << ", " << stopTmp << ", " << stepTmp << ", " << valueTmp << ");\n";
+            return;
+        }
         if (t.isSubscript) {
-            Emitted c = emitExpr(scope, t.subscriptContainer.get());
-            Emitted idx = emitExpr(scope, t.subscriptIndex.get());
-            out << ind(indent) << "pyrt::setItem(" << toVal(c) << ", " << toVal(idx) << ", " << srcValCode << ");\n";
+            // `srcValCode` is the already-unpacked value for this target.
+            // Materialize it before evaluating target expressions, then
+            // evaluate the receiver followed by the index, as Python does.
+            std::string valueTmp = nextTmp();
+            out << ind(indent) << "pyrt::Val " << valueTmp << " = " << srcValCode << ";\n";
+            emitTargetHoistedStmts(scope, t.subscriptContainerHoisted, out, indent);
+            std::string containerTmp = emitExprValueTemp(scope, t.subscriptContainer.get(), out, indent);
+            emitTargetHoistedStmts(scope, t.subscriptIndexHoisted, out, indent);
+            std::string indexTmp = emitExprValueTemp(scope, t.subscriptIndex.get(), out, indent);
+            out << ind(indent) << "pyrt::setItem(" << containerTmp << ", " << indexTmp << ", " << valueTmp << ");\n";
             return;
         }
         if (t.isAttribute) {
-            Emitted obj = emitExpr(scope, t.attrObject.get());
-            out << ind(indent) << "pyrt::setAttr(" << toVal(obj) << ", " << cppStringLiteral(t.attrName) << ", " << srcValCode << ");\n";
+            std::string valueTmp = nextTmp();
+            out << ind(indent) << "pyrt::Val " << valueTmp << " = " << srcValCode << ";\n";
+            emitTargetHoistedStmts(scope, t.attrObjectHoisted, out, indent);
+            std::string objectTmp = emitExprValueTemp(scope, t.attrObject.get(), out, indent);
+            out << ind(indent) << "pyrt::setAttr(" << objectTmp << ", " << cppStringLiteral(t.attrName) << ", " << valueTmp << ");\n";
             return;
         }
         if (!t.isTuple) {
@@ -4737,6 +6866,12 @@ private:
             case StmtKind::Global: case StmtKind::Nonlocal: return;
             case StmtKind::Print: { emitPrint(scope, s, out, indent); return; }
             case StmtKind::Assign: {
+                auto emitValue = [&](Expr const* expr) {
+                    return emitExprWithYieldFrom(scope, expr, out, indent);
+                };
+                auto emitValueTemp = [&](Expr const* expr) {
+                    return emitExprValueTempWithYieldFrom(scope, expr, out, indent);
+                };
                 // Chained assignment (`a = b = c = value`): every extra
                 // target (beyond the primary one handled by the branches
                 // below) is emitted here, from a single already-evaluated
@@ -4747,18 +6882,25 @@ private:
                 auto emitChainedStores = [&](std::string const& valCode) {
                     for (auto const& ct : s.chainedTargets) {
                         if (ct.isSubscript) {
-                            Emitted c = emitExpr(scope, ct.subscriptContainer.get());
-                            Emitted idx = emitExpr(scope, ct.subscriptIndex.get());
-                            out << ind(indent) << "pyrt::setItem(" << toVal(c) << ", " << toVal(idx) << ", " << valCode << ");\n";
+                            emitTargetHoistedStmts(scope, ct.subscriptContainerHoisted, out, indent);
+                            std::string containerTmp = emitExprValueTemp(scope, ct.subscriptContainer.get(), out, indent);
+                            emitTargetHoistedStmts(scope, ct.subscriptIndexHoisted, out, indent);
+                            std::string indexTmp = emitExprValueTemp(scope, ct.subscriptIndex.get(), out, indent);
+                            out << ind(indent) << "pyrt::setItem(" << containerTmp << ", " << indexTmp << ", " << valCode << ");\n";
                         } else if (ct.isSlice) {
-                            Emitted c = emitExpr(scope, ct.sliceContainer.get());
-                            std::string a = ct.sliceStart ? toVal(emitExpr(scope, ct.sliceStart.get())) : "pyrt::Val::none()";
-                            std::string b = ct.sliceStop ? toVal(emitExpr(scope, ct.sliceStop.get())) : "pyrt::Val::none()";
-                            std::string st = ct.sliceStep ? toVal(emitExpr(scope, ct.sliceStep.get())) : "pyrt::Val::none()";
-                            out << ind(indent) << "pyrt::setSliceVal(" << toVal(c) << ", " << a << ", " << b << ", " << st << ", " << valCode << ");\n";
+                            emitTargetHoistedStmts(scope, ct.sliceContainerHoisted, out, indent);
+                            std::string containerTmp = emitExprValueTemp(scope, ct.sliceContainer.get(), out, indent);
+                            emitTargetHoistedStmts(scope, ct.sliceStartHoisted, out, indent);
+                            std::string startTmp = emitOptionalExprValueTemp(scope, ct.sliceStart.get(), out, indent);
+                            emitTargetHoistedStmts(scope, ct.sliceStopHoisted, out, indent);
+                            std::string stopTmp = emitOptionalExprValueTemp(scope, ct.sliceStop.get(), out, indent);
+                            emitTargetHoistedStmts(scope, ct.sliceStepHoisted, out, indent);
+                            std::string stepTmp = emitOptionalExprValueTemp(scope, ct.sliceStep.get(), out, indent);
+                            out << ind(indent) << "pyrt::setSliceVal(" << containerTmp << ", " << startTmp << ", " << stopTmp << ", " << stepTmp << ", " << valCode << ");\n";
                         } else if (ct.isAttr) {
-                            Emitted obj = emitExpr(scope, ct.attrObject.get());
-                            out << ind(indent) << "pyrt::setAttr(" << toVal(obj) << ", " << cppStringLiteral(ct.attrName) << ", " << valCode << ");\n";
+                            emitTargetHoistedStmts(scope, ct.attrObjectHoisted, out, indent);
+                            std::string objectTmp = emitExprValueTemp(scope, ct.attrObject.get(), out, indent);
+                            out << ind(indent) << "pyrt::setAttr(" << objectTmp << ", " << cppStringLiteral(ct.attrName) << ", " << valCode << ");\n";
                         } else if (ct.isNestedUnpack) {
                             emitAssignTargetDestructure(scope, ct.nestedUnpack, valCode, out, indent);
                         } else {
@@ -4775,51 +6917,50 @@ private:
                     }
                 };
                 if (s.attrTargetObject) {
-                    Emitted obj = emitExpr(scope, s.attrTargetObject.get());
-                    Emitted v = emitExpr(scope, s.value.get());
-                    if (s.chainedTargets.empty()) {
-                        out << ind(indent) << "pyrt::setAttr(" << toVal(obj) << ", " << cppStringLiteral(s.attrTargetName) << ", " << toVal(v) << ");\n";
-                    } else {
-                        std::string t = nextTmp();
-                        out << ind(indent) << "pyrt::Val " << t << " = " << toVal(v) << ";\n";
-                        out << ind(indent) << "pyrt::setAttr(" << toVal(obj) << ", " << cppStringLiteral(s.attrTargetName) << ", " << t << ");\n";
-                        emitChainedStores(t);
-                    }
+                    // Assignment evaluates the RHS before evaluating the
+                    // target object. Keep both as separate C++ statements
+                    // so neither C++ argument order nor a direct call can
+                    // reorder side effects.
+                    std::string valueTmp = emitValueTemp(s.value.get());
+                    emitTargetHoistedStmts(scope, s.attrTargetObjectHoisted, out, indent);
+                    std::string objectTmp = emitExprValueTemp(scope, s.attrTargetObject.get(), out, indent);
+                    out << ind(indent) << "pyrt::setAttr(" << objectTmp << ", " << cppStringLiteral(s.attrTargetName) << ", " << valueTmp << ");\n";
+                    emitChainedStores(valueTmp);
                     return;
                 }
                 if (s.subscriptTargetContainer) {
-                    Emitted c = emitExpr(scope, s.subscriptTargetContainer.get());
-                    Emitted idx = emitExpr(scope, s.subscriptTargetIndex.get());
-                    Emitted v = emitExpr(scope, s.value.get());
-                    if (s.chainedTargets.empty()) {
-                        out << ind(indent) << "pyrt::setItem(" << toVal(c) << ", " << toVal(idx) << ", " << toVal(v) << ");\n";
-                    } else {
-                        std::string t = nextTmp();
-                        out << ind(indent) << "pyrt::Val " << t << " = " << toVal(v) << ";\n";
-                        out << ind(indent) << "pyrt::setItem(" << toVal(c) << ", " << toVal(idx) << ", " << t << ");\n";
-                        emitChainedStores(t);
-                    }
+                    // Python order: RHS, receiver, index, store. Materialize
+                    // each expression independently rather than relying on
+                    // unspecified C++ function-argument evaluation order.
+                    std::string valueTmp = emitValueTemp(s.value.get());
+                    emitTargetHoistedStmts(scope, s.subscriptTargetContainerHoisted, out, indent);
+                    std::string containerTmp = emitExprValueTemp(scope, s.subscriptTargetContainer.get(), out, indent);
+                    emitTargetHoistedStmts(scope, s.subscriptTargetIndexHoisted, out, indent);
+                    std::string indexTmp = emitExprValueTemp(scope, s.subscriptTargetIndex.get(), out, indent);
+                    out << ind(indent) << "pyrt::setItem(" << containerTmp << ", " << indexTmp << ", " << valueTmp << ");\n";
+                    emitChainedStores(valueTmp);
                     return;
                 }
                 if (s.sliceTargetContainer) {
-                    Emitted c = emitExpr(scope, s.sliceTargetContainer.get());
-                    std::string a = s.sliceTargetStart ? toVal(emitExpr(scope, s.sliceTargetStart.get())) : "pyrt::Val::none()";
-                    std::string b = s.sliceTargetStop ? toVal(emitExpr(scope, s.sliceTargetStop.get())) : "pyrt::Val::none()";
-                    std::string st = s.sliceTargetStep ? toVal(emitExpr(scope, s.sliceTargetStep.get())) : "pyrt::Val::none()";
-                    Emitted v = emitExpr(scope, s.value.get());
-                    if (s.chainedTargets.empty()) {
-                        out << ind(indent) << "pyrt::setSliceVal(" << toVal(c) << ", " << a << ", " << b << ", " << st << ", " << toVal(v) << ");\n";
-                    } else {
-                        std::string t = nextTmp();
-                        out << ind(indent) << "pyrt::Val " << t << " = " << toVal(v) << ";\n";
-                        out << ind(indent) << "pyrt::setSliceVal(" << toVal(c) << ", " << a << ", " << b << ", " << st << ", " << t << ");\n";
-                        emitChainedStores(t);
-                    }
+                    // Slice stores follow the same RHS-first rule, then
+                    // evaluate the receiver and each present bound in
+                    // start/stop/step order before dispatching the store.
+                    std::string valueTmp = emitValueTemp(s.value.get());
+                    emitTargetHoistedStmts(scope, s.sliceTargetContainerHoisted, out, indent);
+                    std::string containerTmp = emitExprValueTemp(scope, s.sliceTargetContainer.get(), out, indent);
+                    emitTargetHoistedStmts(scope, s.sliceTargetStartHoisted, out, indent);
+                    std::string startTmp = emitOptionalExprValueTemp(scope, s.sliceTargetStart.get(), out, indent);
+                    emitTargetHoistedStmts(scope, s.sliceTargetStopHoisted, out, indent);
+                    std::string stopTmp = emitOptionalExprValueTemp(scope, s.sliceTargetStop.get(), out, indent);
+                    emitTargetHoistedStmts(scope, s.sliceTargetStepHoisted, out, indent);
+                    std::string stepTmp = emitOptionalExprValueTemp(scope, s.sliceTargetStep.get(), out, indent);
+                    out << ind(indent) << "pyrt::setSliceVal(" << containerTmp << ", " << startTmp << ", " << stopTmp << ", " << stepTmp << ", " << valueTmp << ");\n";
+                    emitChainedStores(valueTmp);
                     return;
                 }
                 if (!s.nestedTargets.empty()) {
                     std::string t = nextTmp();
-                    Emitted v = emitExpr(scope, s.value.get());
+                    Emitted v = emitValue(s.value.get());
                     out << ind(indent) << "pyrt::Val " << t << " = " << toVal(v) << ";\n";
                     // Wrap the whole top-level comma list into one synthetic
                     // tuple target so a top-level starred item (`a, *b, c =
@@ -4833,7 +6974,7 @@ private:
                 }
                 if (!s.targets.empty()) {
                     std::string t = nextTmp();
-                    Emitted v = emitExpr(scope, s.value.get());
+                    Emitted v = emitValue(s.value.get());
                     out << ind(indent) << "pyrt::Val " << t << " = " << toVal(v) << ";\n";
                     std::string vec = nextTmp();
                     out << ind(indent) << "pyrt::ValList " << vec << " = pyrt::unpackExact(" << t << ", " << s.targets.size() << ");\n";
@@ -4844,7 +6985,7 @@ private:
                     emitChainedStores(t);
                     return;
                 }
-                Emitted v = emitExpr(scope, s.value.get());
+                Emitted v = emitValue(s.value.get());
                 SKind declKind = resolveOwnerScope(scope, s.name)->kindOf(s.name);
                 if (s.chainedTargets.empty()) {
                     if (rawIntMode_ && declKind == SKind::Int) {
@@ -4872,12 +7013,22 @@ private:
             }
             case StmtKind::AugAssign: {
                 if (s.subscriptTargetContainer) {
-                    Emitted c = emitExpr(scope, s.subscriptTargetContainer.get());
-                    Emitted idx = emitExpr(scope, s.subscriptTargetIndex.get());
-                    Emitted v = emitExpr(scope, s.value.get());
-                    std::string cur = "pyrt::getItem(" + toVal(c) + ", " + toVal(idx) + ")";
+                    // Augmented subscript assignment evaluates the receiver
+                    // and index once, reads the current item before the RHS,
+                    // then computes and stores the result through that same
+                    // receiver/index pair.
+                    emitTargetHoistedStmts(scope, s.subscriptTargetContainerHoisted, out, indent);
+                    std::string containerTmp = emitExprValueTemp(scope, s.subscriptTargetContainer.get(), out, indent);
+                    emitTargetHoistedStmts(scope, s.subscriptTargetIndexHoisted, out, indent);
+                    std::string indexTmp = emitExprValueTemp(scope, s.subscriptTargetIndex.get(), out, indent);
+                    std::string currentTmp = nextTmp();
+                    out << ind(indent) << "pyrt::Val " << currentTmp << " = pyrt::getItem(" << containerTmp << ", " << indexTmp << ");\n";
+                    emitTargetHoistedStmts(scope, s.augRhsHoisted, out, indent);
+                    std::string rhsTmp = emitExprValueTemp(scope, s.value.get(), out, indent);
+                    std::string resultTmp = nextTmp();
                     std::string fn = augOpFnName(s.augOp);
-                    out << ind(indent) << "pyrt::setItem(" << toVal(c) << ", " << toVal(idx) << ", pyrt::" << fn << "(" << cur << ", " << toVal(v) << "));\n";
+                    out << ind(indent) << "pyrt::Val " << resultTmp << " = pyrt::" << fn << "(" << currentTmp << ", " << rhsTmp << ");\n";
+                    out << ind(indent) << "pyrt::setItem(" << containerTmp << ", " << indexTmp << ", " << resultTmp << ");\n";
                     return;
                 }
                 if (s.sliceTargetContainer) {
@@ -4888,21 +7039,24 @@ private:
                     // explicit temporary to preserve Python's evaluation
                     // order and avoid C++'s unspecified function-argument
                     // evaluation order.
+                    emitTargetHoistedStmts(scope, s.sliceTargetContainerHoisted, out, indent);
                     Emitted c = emitExpr(scope, s.sliceTargetContainer.get());
                     std::string cTmp = nextTmp();
                     out << ind(indent) << "pyrt::Val " << cTmp << " = " << toVal(c) << ";\n";
-                    auto emitSliceBound = [&](Expr const* expr) {
+                    auto emitSliceBound = [&](Expr const* expr, std::vector<Stmt> const& hoisted) {
+                        emitTargetHoistedStmts(scope, hoisted, out, indent);
                         if (!expr) return std::string("pyrt::Val::none()");
                         Emitted bound = emitExpr(scope, expr);
                         std::string tmp = nextTmp();
                         out << ind(indent) << "pyrt::Val " << tmp << " = " << toVal(bound) << ";\n";
                         return tmp;
                     };
-                    std::string a = emitSliceBound(s.sliceTargetStart.get());
-                    std::string b = emitSliceBound(s.sliceTargetStop.get());
-                    std::string st = emitSliceBound(s.sliceTargetStep.get());
+                    std::string a = emitSliceBound(s.sliceTargetStart.get(), s.sliceTargetStartHoisted);
+                    std::string b = emitSliceBound(s.sliceTargetStop.get(), s.sliceTargetStopHoisted);
+                    std::string st = emitSliceBound(s.sliceTargetStep.get(), s.sliceTargetStepHoisted);
                     std::string current = nextTmp();
                     out << ind(indent) << "pyrt::Val " << current << " = pyrt::sliceVal(" << cTmp << ", " << a << ", " << b << ", " << st << ");\n";
+                    emitTargetHoistedStmts(scope, s.augRhsHoisted, out, indent);
                     Emitted v = emitExpr(scope, s.value.get());
                     std::string rhs = nextTmp();
                     out << ind(indent) << "pyrt::Val " << rhs << " = " << toVal(v) << ";\n";
@@ -4913,18 +7067,32 @@ private:
                     return;
                 }
                 if (s.attrTargetObject) {
-                    Emitted obj = emitExpr(scope, s.attrTargetObject.get());
-                    Emitted v = emitExpr(scope, s.value.get());
-                    std::string t = nextTmp();
+                    // Attribute augmented assignment loads the current
+                    // value before evaluating the RHS and writes back to the
+                    // same once-evaluated object.
+                    emitTargetHoistedStmts(scope, s.attrTargetObjectHoisted, out, indent);
+                    std::string objectTmp = emitExprValueTemp(scope, s.attrTargetObject.get(), out, indent);
+                    std::string currentTmp = nextTmp();
+                    out << ind(indent) << "pyrt::Val " << currentTmp << " = pyrt::getAttr(" << objectTmp << ", " << cppStringLiteral(s.attrTargetName) << ");\n";
+                    emitTargetHoistedStmts(scope, s.augRhsHoisted, out, indent);
+                    std::string rhsTmp = emitExprValueTemp(scope, s.value.get(), out, indent);
+                    std::string resultTmp = nextTmp();
                     std::string fn = augOpFnName(s.augOp);
-                    out << ind(indent) << "pyrt::Val " << t << " = " << toVal(obj) << ";\n";
-                    out << ind(indent) << "pyrt::setAttr(" << t << ", " << cppStringLiteral(s.attrTargetName) << ", pyrt::" << fn
-                        << "(pyrt::getAttr(" << t << ", " << cppStringLiteral(s.attrTargetName) << "), " << toVal(v) << "));\n";
+                    out << ind(indent) << "pyrt::Val " << resultTmp << " = pyrt::" << fn << "(" << currentTmp << ", " << rhsTmp << ");\n";
+                    out << ind(indent) << "pyrt::setAttr(" << objectTmp << ", " << cppStringLiteral(s.attrTargetName) << ", " << resultTmp << ");\n";
                     return;
                 }
                 ScopeNode* owner = resolveOwnerScope(scope, s.name);
                 SKind declKind = owner->kindOf(s.name);
                 Emitted v = emitExpr(scope, s.value.get());
+                // A simple-name augmented target is loaded before evaluating
+                // the RHS. Snapshot both values in separate statements so a
+                // RHS that mutates the same binding cannot change the value
+                // being augmented, and an unbound read fails before RHS effects.
+                std::string currentTmp = nextTmp(), rhsTmp = nextTmp();
+                out << ind(indent) << "auto " << currentTmp << " = " << checkedRead(owner, s.name) << ";\n";
+                emitTargetHoistedStmts(scope, s.augRhsHoisted, out, indent);
+                out << ind(indent) << "[[maybe_unused]] auto " << rhsTmp << " = " << v.code << ";\n";
                 bool bitwiseDirectOp = (s.augOp == "&" || s.augOp == "|" || s.augOp == "^");
                 bool bitwiseShiftOp = (s.augOp == "<<" || s.augOp == ">>");
                 // Every branch below reads `s.name`'s CURRENT value (via
@@ -4938,10 +7106,10 @@ private:
                 // so the *next* read within this same function sees it as
                 // bound, no matter which branch fired.
                 if (isNativeKind(declKind) && declKind != SKind::Float && isNativeKind(v.kind) && v.kind != SKind::Float && bitwiseDirectOp) {
-                    out << ind(indent) << vid(s.name) << " = " << checkedRead(owner, s.name) << " " << s.augOp << " " << v.code << ";\n";
+                    out << ind(indent) << vid(s.name) << " = " << currentTmp << " " << s.augOp << " " << rhsTmp << ";\n";
                 } else if (isNativeKind(declKind) && declKind != SKind::Float && isNativeKind(v.kind) && v.kind != SKind::Float && bitwiseShiftOp) {
                     std::string fn = s.augOp == "<<" ? "shiftLeftI" : "shiftRightI";
-                    out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << checkedRead(owner, s.name) << ", " << v.code << ");\n";
+                    out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << currentTmp << ", " << rhsTmp << ");\n";
                 } else if (isNativeKind(declKind) && isNativeKind(v.kind) && (s.augOp == "+" || s.augOp == "-" || s.augOp == "*")) {
                     if (declKind != SKind::Float && v.kind != SKind::Float) {
                         // Overflow-checked (see pyrt.hpp's addOvfI64/
@@ -4950,21 +7118,28 @@ private:
                         // compound-assignment operator, silently wrapping
                         // past 64 bits instead of raising.
                         std::string fn = s.augOp == "+" ? "addOvfI64" : s.augOp == "-" ? "subOvfI64" : "mulOvfI64";
-                        std::string ac = declKind == SKind::Bool ? "(std::int64_t)(" + checkedRead(owner, s.name) + ")" : checkedRead(owner, s.name);
-                        std::string bc = v.kind == SKind::Bool ? "(std::int64_t)(" + v.code + ")" : v.code;
+                        std::string ac = declKind == SKind::Bool ? "(std::int64_t)(" + currentTmp + ")" : currentTmp;
+                        std::string bc = v.kind == SKind::Bool ? "(std::int64_t)(" + rhsTmp + ")" : rhsTmp;
                         out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << ac << ", " << bc << ");\n";
                     } else {
-                        out << ind(indent) << vid(s.name) << " = " << checkedRead(owner, s.name) << " " << s.augOp << " " << v.code << ";\n";
+                        out << ind(indent) << vid(s.name) << " = " << currentTmp << " " << s.augOp << " " << rhsTmp << ";\n";
                     }
                 } else if (isNativeKind(declKind) && (s.augOp == "+" || s.augOp == "-" || s.augOp == "*" || s.augOp == "//" || s.augOp == "%" || s.augOp == "**") && isNativeKind(v.kind)) {
                     std::string fn = s.augOp == "//" ? "floorDivI" : s.augOp == "%" ? "modI" : "ipow";
-                    out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << checkedRead(owner, s.name) << ", " << v.code << ");\n";
+                    out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << currentTmp << ", " << rhsTmp << ");\n";
                 } else if (declKind == SKind::Int && isFastIntKind(v.kind) &&
                            (s.augOp == "+" || s.augOp == "-" || s.augOp == "*" || s.augOp == "//" || s.augOp == "%")) {
                     if (rawIntMode_) {
-                        std::string fn = s.augOp == "+" ? "fastI64Add" : s.augOp == "-" ? "fastI64Sub"
+                        if (rawIntCtypesKernel_ && rawIntTarget_ &&
+                            s.name == rawIntTarget_->fastI64CtypesAccumulator && s.augOp == "+") {
+                            // The wrapper guarded n so n signed c_int results
+                            // cannot overflow this int64 accumulator.
+                            out << ind(indent) << vid(s.name) << " = " << currentTmp << " + " << rhsTmp << ";\n";
+                        } else {
+                            std::string fn = s.augOp == "+" ? "fastI64Add" : s.augOp == "-" ? "fastI64Sub"
                                        : s.augOp == "*" ? "fastI64Mul" : s.augOp == "//" ? "fastI64FloorDiv" : "fastI64Mod";
-                        out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << checkedRead(owner, s.name) << ", " << v.code << ");\n";
+                            out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << currentTmp << ", " << rhsTmp << ");\n";
+                        }
                     } else {
                         long long constAddend = 0;
                         auto foldedAddend = (fastMode_ && owner == scope && s.augOp == "+" && s.value)
@@ -4976,21 +7151,23 @@ private:
                             std::string delta = constAddend == std::numeric_limits<long long>::min()
                                 ? "std::numeric_limits<std::int64_t>::min()"
                                 : std::to_string(constAddend) + "LL";
-                            out << ind(indent) << "(void)(" << checkedRead(owner, s.name) << ");\n";
+                            out << ind(indent) << "(void)" << currentTmp << ";\n";
+                            out << ind(indent) << "(void)" << rhsTmp << ";\n";
                             out << ind(indent) << "pyrt::fastIntAddConstAssign(" << vid(s.name) << ", " << delta << ");\n";
                         } else {
                             std::string fn = s.augOp == "+" ? "fastIntAdd" : s.augOp == "-" ? "fastIntSub"
                                            : s.augOp == "*" ? "fastIntMul" : s.augOp == "//" ? "fastIntFloorDiv" : "fastIntMod";
                             std::string cur = nextTmp(), rhs = nextTmp();
-                            out << ind(indent) << "pyrt::Val " << cur << " = " << checkedRead(owner, s.name) << ";\n";
-                            out << ind(indent) << "pyrt::Val " << rhs << " = " << toVal(v) << ";\n";
+                            out << ind(indent) << "pyrt::Val " << cur << " = " << toVal(Emitted{currentTmp, declKind}) << ";\n";
+                            out << ind(indent) << "pyrt::Val " << rhs << " = " << toVal(Emitted{rhsTmp, v.kind}) << ";\n";
                             out << ind(indent) << vid(s.name) << " = pyrt::" << fn << "(" << cur << ", " << rhs << ");\n";
                         }
                     }
                 } else {
                     std::string fn = augOpFnName(s.augOp);
-                    std::string cur = isNativeKind(declKind) ? "pyrt::toVal(" + checkedRead(owner, s.name) + ")" : checkedRead(owner, s.name);
-                    std::string result = "pyrt::" + fn + "(" + cur + ", " + toVal(v) + ")";
+                    std::string cur = toVal(Emitted{currentTmp, declKind});
+                    std::string rhs = toVal(Emitted{rhsTmp, v.kind});
+                    std::string result = "pyrt::" + fn + "(" + cur + ", " + rhs + ")";
                     if (isNativeKind(declKind)) {
                         out << ind(indent) << vid(s.name) << " = (" << result << ")."
                             << (declKind == SKind::Int ? "asInt" : declKind == SKind::Float ? "asDouble" : "truthy") << "();\n";
@@ -5019,15 +7196,33 @@ private:
             case StmtKind::While: {
                 std::optional<std::string> flag;
                 if (s.hasElse) { flag = nextTmp(); out << ind(indent) << "bool " << *flag << " = true;\n"; }
-                Emitted c = emitExpr(scope, s.cond.get());
-                std::string cond = truthyExpr(c);
-                out << ind(indent) << "while (" << cond << ") {\n";
-                loopDepth_++;
-                loopElseFlags_.push_back(flag);
-                emitBlock(scope, s.thenBody, out, indent + 1);
-                loopElseFlags_.pop_back();
-                loopDepth_--;
-                out << ind(indent) << "}\n";
+                if (s.whileCondHoisted.empty()) {
+                    Emitted c = emitExpr(scope, s.cond.get());
+                    std::string cond = truthyExpr(c);
+                    out << ind(indent) << "while (" << cond << ") {\n";
+                    loopDepth_++;
+                    loopElseFlags_.push_back(flag);
+                    emitBlock(scope, s.thenBody, out, indent + 1);
+                    loopElseFlags_.pop_back();
+                    loopDepth_--;
+                    out << ind(indent) << "}\n";
+                } else {
+                    // Yielded values in a while-test must be evaluated on
+                    // every iteration, not once before the loop. The test
+                    // prelude runs inside this explicit loop; its natural
+                    // false exit does not clear the loop-else flag (only a
+                    // Python `break` emitted from the body does that).
+                    out << ind(indent) << "while (true) {\n";
+                    loopDepth_++;
+                    loopElseFlags_.push_back(flag);
+                    emitBlock(scope, s.whileCondHoisted, out, indent + 1);
+                    Emitted c = emitExpr(scope, s.cond.get());
+                    out << ind(indent + 1) << "if (!(" << truthyExpr(c) << ")) break;\n";
+                    emitBlock(scope, s.thenBody, out, indent + 1);
+                    loopElseFlags_.pop_back();
+                    loopDepth_--;
+                    out << ind(indent) << "}\n";
+                }
                 if (s.hasElse) {
                     out << ind(indent) << "if (" << *flag << ") {\n";
                     emitBlock(scope, s.elseBody, out, indent + 1);
@@ -5049,18 +7244,19 @@ private:
                 return;
             }
             case StmtKind::Break: {
-                if (!loopElseFlags_.empty() && loopElseFlags_.back().has_value()) {
-                    out << ind(indent) << *loopElseFlags_.back() << " = false;\n";
-                }
-                out << ind(indent) << "break;\n";
+                emitLoopTransfer(scope, true, out, indent);
                 return;
             }
-            case StmtKind::Continue: out << ind(indent) << "continue;\n"; return;
+            case StmtKind::Continue: {
+                emitLoopTransfer(scope, false, out, indent);
+                return;
+            }
             case StmtKind::Assert: {
                 Emitted c = emitExpr(scope, s.cond.get());
                 std::string cond = isNativeKind(c.kind) ? (c.kind == SKind::Bool ? c.code : "((" + c.code + ") != 0)") : "(" + c.code + ").truthy()";
                 out << ind(indent) << "if (!(" << cond << ")) {\n";
                 if (s.assertMsg) {
+                    emitTargetHoistedStmts(scope, s.assertMsgHoisted, out, indent + 1);
                     Emitted m = emitExpr(scope, s.assertMsg.get());
                     out << ind(indent + 1) << "pyrt::pyError(\"AssertionError: \" + pyrt::toStr(" << toVal(m) << "));\n";
                 } else {
@@ -5070,66 +7266,33 @@ private:
                 return;
             }
             case StmtKind::Del: {
-                for (auto const& target : s.delTargets) {
+                for (std::size_t targetIndex = 0; targetIndex < s.delTargets.size(); ++targetIndex) {
+                    if (targetIndex < s.delTargetHoisted.size())
+                        emitTargetHoistedStmts(scope, s.delTargetHoisted[targetIndex], out, indent);
+                    auto const& target = s.delTargets[targetIndex];
                     if (target->kind == ExprKind::Name) {
-                        // Plain-name deletion (`del x`) is now supported
-                        // for the common case: an ordinary function-local
-                        // that's bound-tracked (see `isBoundTracked`) -
-                        // this is exactly the same `__ub_<name>` flag
-                        // mechanism `checkedRead`/`markBound` already use
-                        // for `UnboundLocalError` detection (see their own
-                        // doc comments), so `del` simply reuses it: first
-                        // a `checkedRead` (verified against CPython: `del`
-                        // on an ALREADY-unbound/deleted local itself raises
-                        // `UnboundLocalError`, not a silent no-op - e.g. a
-                        // double `del x` the second time around), then
-                        // flip the flag back to false. A later re-
-                        // assignment to the same name works completely
-                        // normally afterwards (ordinary `markBound` flips
-                        // it back to true) - this is pure flag
-                        // bookkeeping, the underlying native/Val storage
-                        // is never actually destroyed, matching every
-                        // other "declared once, hoisted to function top"
-                        // local in this engine. Still NOT supported (a
-                        // real, disclosed narrowing - a clear compile-time
-                        // diagnostic, never a silent divergence): deleting
-                        // a module-level global (this engine's `root_`
-                        // scope is deliberately excluded from bound-
-                        // tracking entirely, and real CPython's post-`del`
-                        // read there raises a different exception,
-                        // `NameError`, not `UnboundLocalError` - a larger,
-                        // separate, already-disclosed gap - see section 9
-                        // item 4's sub-gaps in DOCUMENTATION.md); deleting
-                        // a parameter/`*args`/`**kwargs` name (no
-                        // `__ub_<name>` flag exists for one at all, since
-                        // an ordinary read never needs one - a parameter
-                        // is always bound the instant the function starts);
-                        // and deleting a `global`/`nonlocal`-declared name
-                        // or a nested `def`'s own name (both deliberately
-                        // excluded from this flag mechanism for the same
-                        // closure-boundary-sharing reasons documented on
-                        // `isBoundTracked`).
                         std::string const& delName = target->strVal;
-                        if (isBoundTracked(scope, delName)) {
-                            out << ind(indent) << "(void)" << checkedRead(scope, delName) << ";\n";
-                            out << ind(indent) << ubid(delName) << " = false;\n";
+                        ScopeNode* delOwner = resolveOwnerScope(scope, delName);
+                        if (delOwner && isBoundTracked(delOwner, delName)) {
+                            out << ind(indent) << "(void)" << checkedRead(delOwner, delName) << ";\n";
+                            out << ind(indent) << bindingFlagId(delOwner, delName) << " = false;\n";
                             continue;
                         }
-                        diags_.error(s.line, 1, "'del <name>' (unbinding a plain variable) is only supported for an ordinary function-local variable in this engine - not for a module-level global, a function parameter, a 'global'/'nonlocal'-declared name, or a nested 'def' name");
+                        diags_.error(s.line, 1, "'del <name>' is supported for tracked module globals and ordinary function locals, but not for parameters, nonlocal bindings, or direct top-level function names");
                         continue;
                     }
                     if (target->kind == ExprKind::Subscript && !target->isSlice) {
-                        Emitted c = emitExpr(scope, target->lhs.get());
-                        Emitted idx = emitExpr(scope, target->rhs.get());
-                        out << ind(indent) << "pyrt::delItem(" << toVal(c) << ", " << toVal(idx) << ");\n";
+                        std::string containerTmp = emitExprValueTemp(scope, target->lhs.get(), out, indent);
+                        std::string indexTmp = emitExprValueTemp(scope, target->rhs.get(), out, indent);
+                        out << ind(indent) << "pyrt::delItem(" << containerTmp << ", " << indexTmp << ");\n";
                         continue;
                     }
                     if (target->kind == ExprKind::Subscript && target->isSlice) {
-                        Emitted c = emitExpr(scope, target->lhs.get());
-                        std::string a = target->sliceStart ? toVal(emitExpr(scope, target->sliceStart.get())) : "pyrt::Val::none()";
-                        std::string b = target->sliceStop ? toVal(emitExpr(scope, target->sliceStop.get())) : "pyrt::Val::none()";
-                        std::string st = target->sliceStep ? toVal(emitExpr(scope, target->sliceStep.get())) : "pyrt::Val::none()";
-                        out << ind(indent) << "pyrt::delSliceVal(" << toVal(c) << ", " << a << ", " << b << ", " << st << ");\n";
+                        std::string containerTmp = emitExprValueTemp(scope, target->lhs.get(), out, indent);
+                        std::string startTmp = emitOptionalExprValueTemp(scope, target->sliceStart.get(), out, indent);
+                        std::string stopTmp = emitOptionalExprValueTemp(scope, target->sliceStop.get(), out, indent);
+                        std::string stepTmp = emitOptionalExprValueTemp(scope, target->sliceStep.get(), out, indent);
+                        out << ind(indent) << "pyrt::delSliceVal(" << containerTmp << ", " << startTmp << ", " << stopTmp << ", " << stepTmp << ");\n";
                         continue;
                     }
                     if (target->kind == ExprKind::Attribute) {
@@ -5149,16 +7312,67 @@ private:
                 return;
             }
             case StmtKind::Return: {
+                if (auto frameIndex = findFinallyFrame(scope, FinallyTransfer::Return)) {
+                    std::string valueExpr = "pyrt::Val::none()";
+                    bool returnHasValue = s.value != nullptr;
+                    if (rawIntMode_) {
+                        if (s.value) {
+                            Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent);
+                            valueExpr = "pyrt::Val::integer(" + v.code + ")";
+                        }
+                    } else if (fastMode_) {
+                        if (s.value) {
+                            // Preserve the proven fast-return conversion, but
+                            // box it while the value crosses finally frames.
+                            Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent);
+                            std::string code;
+                            if (fastReturnKind_ == SKind::Int) {
+                                code = toVal(v);
+                            } else if (v.kind == fastReturnKind_) {
+                                code = v.code;
+                            } else if (isNativeKind(v.kind)) {
+                                code = "(" + nativeCppType(fastReturnKind_) + ")(" + v.code + ")";
+                            } else {
+                                char const* conv = fastReturnKind_ == SKind::Float ? "asDouble" : "truthy";
+                                code = "(" + v.code + ")." + conv + "()";
+                            }
+                            valueExpr = toVal(Emitted{code, fastReturnKind_});
+                        }
+                    } else if (inGeneratorBody_) {
+                        // Evaluate and preserve a generator's return value
+                        // before the finally suite runs. The pending value
+                        // and presence bit travel through nested finally
+                        // frames together, then become StopIteration.value
+                        // at the iterator boundary.
+                        if (s.value) {
+                            Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent);
+                            valueExpr = toVal(v);
+                        }
+                    } else if (s.value) {
+                        Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent);
+                        valueExpr = toVal(v);
+                    }
+                    FinallyFrame const& frame = activeFinallyFrames_[*frameIndex];
+                    std::string valueTmp = nextTmp();
+                    out << ind(indent) << "pyrt::Val " << valueTmp << " = " << valueExpr << ";\n";
+                    out << ind(indent) << frame.returnValueVar << " = " << valueTmp << ";\n";
+                    out << ind(indent) << frame.returnHasValueVar << " = " << (returnHasValue ? "true" : "false") << ";\n";
+                    out << ind(indent) << frame.flowVar << " = " << kFinallyFlowReturn << ";\n";
+                    out << ind(indent) << "goto " << frame.exitLabel << ";\n";
+                    return;
+                }
                 if (rawIntMode_) {
-                    Emitted v = s.value ? emitExpr(scope, s.value.get()) : Emitted{"0", SKind::Int};
+                    Emitted v = s.value ? emitExprWithYieldFrom(scope, s.value.get(), out, indent) : Emitted{"0", SKind::Int};
                     out << ind(indent) << "return " << v.code << ";\n";
                     return;
                 }
                 if (fastMode_) {
-                    // The specialization pass proved every return expression
-                    // has fastReturnKind_. Python ints use a boxed Val return
-                    // type; float/bool returns may use their native C++ type.
-                    Emitted v = s.value ? emitExpr(scope, s.value.get()) : Emitted{nativeDefault(fastReturnKind_), fastReturnKind_};
+                    // The ordinary `_fast` specialization pass proved every
+                    // return expression has fastReturnKind_. Python ints use
+                    // a boxed Val return here; float/bool may use native C++.
+                    // Guarded `_i64` returns are emitted in the rawIntMode_
+                    // branch above and retain the Val fallback.
+                    Emitted v = s.value ? emitExprWithYieldFrom(scope, s.value.get(), out, indent) : Emitted{nativeDefault(fastReturnKind_), fastReturnKind_};
                     std::string code;
                     if (fastReturnKind_ == SKind::Int) {
                         code = toVal(v);
@@ -5173,74 +7387,54 @@ private:
                     out << ind(indent) << "return " << code << ";\n";
                     return;
                 }
-                // Inside a generator function's coroutine body (see
-                // inGeneratorBody_'s comment and GenTask's doc comment in
-                // pyrt.hpp), `return` - with or without a value - simply
-                // ends the generator early (raises StopIteration in real
-                // Python; a consumer never sees the return value itself
-                // via ordinary iteration, which is this engine's only
-                // supported consumption model - see ExprKind::Yield's
-                // comment) by finishing the coroutine (`co_return`), which
-                // the pull-based `K::Iterator` protocol surfaces to any
-                // consumer as "no more values". Any return-value
-                // expression is still evaluated for its side effects
-                // first, exactly like CPython would, then discarded.
-                if (inGeneratorBody_) {
-                    if (s.value) { Emitted v = emitExpr(scope, s.value.get()); out << ind(indent) << "(void)(" << toVal(v) << ");\n"; }
+                if (inAsyncGeneratorBody_) {
+                    // Async generators cannot return a value; the placement
+                    // validator rejects one. A bare return completes the
+                    // async iteration, which the runtime surfaces as
+                    // StopAsyncIteration to the outstanding __anext__ call.
                     out << ind(indent) << "co_return;\n";
                     return;
                 }
-                // Inside a real `async def` function's coroutine body
-                // (see inAsyncBody_'s comment and AsyncTask's doc comment
-                // in pyrt.hpp) - unlike a generator's `return`, this is a
-                // REAL result value (`AsyncTask::promise_type::
-                // return_value`), published to every `await`er via the
-                // engine's actual event loop once this coroutine reaches
-                // its `final_suspend`, exactly matching real Python's
-                // "a coroutine's `return value` becomes whatever `await
-                // the_coroutine()` evaluates to" semantics.
+                // In a synchronous generator, `return value` completes the
+                // coroutine with a PEP 380 return payload. The iterator
+                // wrapper turns that into StopIteration.value.
+                if (inGeneratorBody_) {
+                    if (s.value) {
+                        Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent);
+                        out << ind(indent) << "co_return pyrt::GenReturn{true, " << toVal(v) << "};\n";
+                    } else {
+                        out << ind(indent) << "co_return pyrt::GenReturn{false, pyrt::Val::none()};\n";
+                    }
+                    return;
+                }
                 if (inAsyncBody_) {
-                    if (s.value) { Emitted v = emitExpr(scope, s.value.get()); out << ind(indent) << "co_return (" << toVal(v) << ");\n"; }
+                    if (s.value) { Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent); out << ind(indent) << "co_return (" << toVal(v) << ");\n"; }
                     else out << ind(indent) << "co_return pyrt::Val::none();\n";
                     return;
                 }
-                if (s.value) { Emitted v = emitExpr(scope, s.value.get()); out << ind(indent) << "return " << toVal(v) << ";\n"; }
+                if (s.value) { Emitted v = emitExprWithYieldFrom(scope, s.value.get(), out, indent); out << ind(indent) << "return " << toVal(v) << ";\n"; }
                 else out << ind(indent) << "return pyrt::Val::none();\n";
                 return;
             }
             case StmtKind::ExprStmt: {
-                // A bare `yield value`/`yield from iterable` expression-
-                // statement directly inside a generator function's body -
-                // the one supported shape (see ExprKind::Yield's comment).
-                // Intercepted here, before the generic emitExpr dispatch,
-                // so the Yield node never reaches emitExpr's own Yield
-                // case (reserved for every OTHER, unsupported position,
-                // where it raises a clear diagnostic instead).
-                if (inGeneratorBody_ && s.exprStmtValue && s.exprStmtValue->kind == ExprKind::Yield) {
-                    Expr const* y = s.exprStmtValue.get();
-                    if (y->op == "from") {
-                        // `yield from iterable` delegates one value at a
-                        // time for every supported iterator kind, including
-                        // a hand-written `__iter__`/`__next__` class and a
-                        // live built-in container iterator. This avoids
-                        // draining custom iterables before the outer
-                        // generator can yield its first value.
-                        Emitted iterable = emitExpr(scope, y->lhs.get());
-                        std::string srcT = nextTmp(), iterT = nextTmp(), nvT = nextTmp(), exT = nextTmp();
-                        out << ind(indent) << "{\n";
-                        out << ind(indent + 1) << "pyrt::Val " << srcT << " = " << toVal(iterable) << ";\n";
-                        out << ind(indent + 1) << "pyrt::Val " << iterT << " = pyrt::iterBuiltin(" << srcT << ");\n";
-                        out << ind(indent + 1) << "while (true) {\n";
-                        out << ind(indent + 2) << "pyrt::Val " << nvT << ";\n";
-                        out << ind(indent + 2) << "try { " << nvT << " = pyrt::nextBuiltin(" << iterT << "); } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopIteration\") break; throw; }\n";
-                        out << ind(indent + 2) << "co_yield " << nvT << ";\n";
-                        out << ind(indent + 1) << "}\n";
-                        out << ind(indent) << "}\n";
-                    } else {
-                        std::string valCode = y->lhs ? toVal(emitExpr(scope, y->lhs.get())) : "pyrt::Val::none()";
-                        out << ind(indent) << "co_yield " << valCode << ";\n";
+                // A standalone `yield`/`yield from` expression directly
+                // inside a generator body. Parenthesized forms are the same
+                // source expression after stripping Group nodes.
+                if (inGeneratorBody_) {
+                    Expr const* y = unwrapExprGroups(s.exprStmtValue.get());
+                    if (y && y->kind == ExprKind::Yield) {
+                        if (y->op == "from") {
+                            // The shared lowering keeps delegation pull-based
+                            // and also observes StopIteration.value (the
+                            // result is intentionally discarded for this
+                            // expression-statement form).
+                            (void)emitYieldFromValue(scope, y, out, indent);
+                        } else {
+                            std::string valCode = y->lhs ? toVal(emitExpr(scope, y->lhs.get())) : "pyrt::Val::none()";
+                            out << ind(indent) << "co_yield " << valCode << ";\n";
+                        }
+                        return;
                     }
-                    return;
                 }
                 Emitted v = emitExpr(scope, s.exprStmtValue.get());
                 out << ind(indent) << "(void)(" << v.code << ");\n";
@@ -5248,6 +7442,7 @@ private:
             }
             case StmtKind::FunctionDef: {
                 emitNestedFunctionDef(scope, s, out, indent);
+                markBound(scope, s.name, out, indent);
                 return;
             }
             case StmtKind::Raise: { emitRaise(scope, s, out, indent); return; }
@@ -5362,6 +7557,14 @@ private:
                     for (std::size_t ai = 0; ai < s.classAttrNames.size(); ++ai) {
                         std::string const& attrName = s.classAttrNames[ai];
                         Emitted val = emitExpr(&attrScope, s.classAttrValues[ai].get());
+                        bool const isGlobalStore = ai < s.classAttrIsGlobal.size() && s.classAttrIsGlobal[ai];
+                        if (isGlobalStore) {
+                            std::string const globalValue = nextTmp();
+                            out << ind(indent + 1) << "pyrt::Val " << globalValue << " = " << toVal(val) << ";\n";
+                            out << ind(indent + 1) << vid(attrName) << " = " << globalValue << ";\n";
+                            markBound(root_, attrName, out, indent + 1);
+                            continue;
+                        }
                         out << ind(indent + 1) << "pyrt::Val " << vid(attrName) << " = " << toVal(val) << ";\n";
                         out << ind(indent + 1) << "pyrt::classRegistry()[" << cppStringLiteral(s.name)
                             << "].classAttrs[" << cppStringLiteral(attrName) << "] = " << vid(attrName) << ";\n";
@@ -5417,6 +7620,7 @@ private:
     // there's no `from` clause at all.
     std::string emitRaiseCause(ScopeNode* scope, Stmt const& s, std::ostringstream& out, int indent) {
         if (!s.raiseFromValue) return "nullptr";
+        emitTargetHoistedStmts(scope, s.raiseFromHoisted, out, indent);
         Emitted cv = emitExpr(scope, s.raiseFromValue.get());
         std::string ctmp = nextTmp();
         out << ind(indent) << "pyrt::Val " << ctmp << " = " << toVal(cv) << ";\n";
@@ -5532,152 +7736,134 @@ private:
     }
 
     // `try: <body> except Type [as name]: ... (more except clauses) [else:
-    // ...] [finally: ...]`. See `pyrt::FinallyGuard` in runtime/pyrt.hpp
-    // for how `finally:`'s guaranteed-to-run-on-every-exit-path semantics
-    // are implemented (a single RAII guard, not duplicated finally code).
+    // ...] [finally: ...]`. A `finally` suite is emitted at a shared
+    // epilogue label. Source `return`/`break`/`continue` statements that
+    // leave this try-suite record their pending transfer and jump there;
+    // this preserves Python's rule that control flow in the finally-suite
+    // can replace that pending transfer, and keeps the suite in its real
+    // lexical loop/function context (unlike a destructor lambda).
     void emitTry(ScopeNode* scope, Stmt const& s, std::ostringstream& out, int indent) {
-        out << ind(indent) << "{\n";
+        std::optional<FinallyFrame> frame;
+        int bodyIndent = indent;
         if (s.hasFinally) {
-            std::ostringstream finOut;
-            emitBlock(scope, s.finallyBody, finOut, indent + 2);
-            std::string fgName = nextTmp();
-            out << ind(indent + 1) << "pyrt::FinallyGuard " << fgName << "{[&]() {\n" << finOut.str() << ind(indent + 1) << "}};\n";
-        }
-        std::string okFlag = nextTmp();
-        // The flag itself is only meaningful to a `try`'s `else:` clause
-        // (see below - it runs exactly when no exception occurred); for
-        // the overwhelmingly common `try/except` with no `else:`, skip
-        // declaring/writing it at all rather than emitting a write-only
-        // local that -O2 would optimize away anyway but that still
-        // triggers a `-Wunused-but-set-variable` warning on every build.
-        if (s.hasElse) out << ind(indent + 1) << "bool " << okFlag << " = true;\n";
+            FinallyFrame f;
+            f.scope = scope;
+            f.loopDepth = loopDepth_;
+            f.flowVar = nextTmp();
+            f.targetDepthVar = nextTmp();
+            f.returnValueVar = nextTmp();
+            f.returnHasValueVar = nextTmp();
+            f.pendingExceptionVar = nextTmp();
+            f.exitLabel = nextTmp() + "_finally_exit";
+            frame = f;
 
-        // Real C++ coroutines forbid `co_await` directly inside a `catch`
-        // handler ("await expressions are not permitted in handlers" -
-        // this is a hard [expr.await] language rule, not a quality-of-
-        // implementation limitation). Since `inAsyncBody_` now lowers a
-        // real `await` to a real `co_await` (see the `__awaitVal`
-        // dispatch case), an `except` clause's body can no longer be
-        // emitted directly inside the C++ `catch` block whenever this
-        // whole `try` lives inside an `async def` - e.g. `async with`'s
-        // own desugaring (`lowerWithItemsChain`) awaits `__aexit__`
-        // inside exactly such a clause, and a user could just as well
-        // write `except Foo: await bar()` directly. The fix: catch the
-        // exception, copy it into an ordinary (non-handler) local, and
-        // exit the `catch` immediately - then run the actual matching-
-        // clause if/elif chain (which may freely `co_await`) as a plain
-        // `if` block AFTER the `catch` has already closed. This is
-        // observably identical to the original catch-body placement in
-        // every other respect (the exception is still fully captured by
-        // value before the handler exits, any re-throw from the body
-        // still propagates normally, `else:`/`finally:` timing is
-        // unchanged) - so it's used unconditionally for every `try`
-        // inside an async body that has at least one `except` clause,
-        // rather than only when a clause provably contains an `await`,
-        // to keep this one strategy easy to verify as always correct.
-        bool deferClauseBodies = inAsyncBody_ && !s.exceptClauses.empty();
+            out << ind(indent) << "{\n";
+            out << ind(indent + 1) << "[[maybe_unused]] int " << f.flowVar << " = 0;\n";
+            out << ind(indent + 1) << "[[maybe_unused]] int " << f.targetDepthVar << " = 0;\n";
+            out << ind(indent + 1) << "[[maybe_unused]] pyrt::Val " << f.returnValueVar << " = pyrt::Val::none();\n";
+            out << ind(indent + 1) << "[[maybe_unused]] bool " << f.returnHasValueVar << " = false;\n";
+            out << ind(indent + 1) << "std::exception_ptr " << f.pendingExceptionVar << ";\n";
+            out << ind(indent + 1) << "if (false) goto " << f.exitLabel << ";\n";
+            out << ind(indent + 1) << "try {\n";
+            bodyIndent = indent + 2;
+            activeFinallyFrames_.push_back(f);
+        }
+
+        // This block is the original lexical scope around the try/except/
+        // else machinery. The extra outer try/catch above, when present,
+        // only captures exceptions so the finally suite can run outside a
+        // C++ handler (important for `co_await` in async finally clauses).
+        out << ind(bodyIndent) << "{\n";
+        int const contentIndent = bodyIndent + 1;
+        std::string okFlag = nextTmp();
+        // The flag is only meaningful to a `try`'s `else:` clause; avoid
+        // emitting a write-only local for the common try/except form.
+        if (s.hasElse) out << ind(contentIndent) << "bool " << okFlag << " = true;\n";
+
+        // C++ forbids coroutine suspension expressions in a catch handler:
+        // both `co_await` and the `co_await`-based `co_yield` expansion are
+        // ill-formed there. For async functions and generators, capture the
+        // matched Python exception in the handler, close the C++ handler,
+        // then run the Python except suite in the surrounding coroutine.
+        bool deferClauseBodies = (inAsyncBody_ || inGeneratorBody_) && !s.exceptClauses.empty();
         std::string excVar = "__exc_" + okFlag;
         std::string caughtFlag;
         if (deferClauseBodies) {
-            // Declared OUTSIDE the `try`/`catch` entirely (ordinary block
-            // locals, not handler-scoped) so they're still valid once the
-            // `catch` has closed - see this function's doc comment above.
             caughtFlag = nextTmp();
             excVar = "__excstore_" + okFlag;
-            out << ind(indent + 1) << "bool " << caughtFlag << " = false;\n";
-            out << ind(indent + 1) << "pyrt::PyException " << excVar << ";\n";
+            out << ind(contentIndent) << "bool " << caughtFlag << " = false;\n";
+            out << ind(contentIndent) << "pyrt::PyException " << excVar << ";\n";
         }
 
-        out << ind(indent + 1) << "try {\n";
-        emitBlock(scope, s.thenBody, out, indent + 2);
-        out << ind(indent + 1) << "} catch (pyrt::PyException const& __exc_" << okFlag << ") {\n";
-        if (s.hasElse) out << ind(indent + 2) << okFlag << " = false;\n";
+        out << ind(contentIndent) << "try {\n";
+        emitBlock(scope, s.thenBody, out, contentIndent + 1);
+        out << ind(contentIndent) << "} catch (pyrt::PyException const& __exc_" << okFlag << ") {\n";
+        if (s.hasElse) out << ind(contentIndent + 1) << okFlag << " = false;\n";
         if (deferClauseBodies) {
-            out << ind(indent + 2) << excVar << " = __exc_" << okFlag << ";\n";
-            out << ind(indent + 2) << caughtFlag << " = true;\n";
-            out << ind(indent + 1) << "}\n";
-            out << ind(indent + 1) << "if (" << caughtFlag << ") {\n";
+            out << ind(contentIndent + 1) << excVar << " = __exc_" << okFlag << ";\n";
+            out << ind(contentIndent + 1) << caughtFlag << " = true;\n";
+            out << ind(contentIndent) << "}\n";
+            out << ind(contentIndent) << "if (" << caughtFlag << ") {\n";
         }
         bool first = true;
         bool hadBareExcept = false;
         for (auto const& cl : s.exceptClauses) {
             if (cl.types.empty()) {
-                // Bare `except:` - always matches; must be the last clause
-                // (CPython enforces this at compile time too, via a
-                // SyntaxError for an unreachable clause after a bare
-                // except) - closes off the if/else-if chain as a final
-                // unconditional `else`, so no trailing rethrow is emitted
-                // after it (see `hadBareExcept` below).
+                // A bare `except:` always matches and must be last.
                 hadBareExcept = true;
-                out << ind(indent + 2) << (first ? "" : "else ") << "{\n";
+                out << ind(contentIndent + 1) << (first ? "" : "else ") << "{\n";
             } else {
                 std::string cond;
                 for (std::size_t i = 0; i < cl.types.size(); ++i) {
                     if (i) cond += " || ";
                     cond += "pyrt::excIsA(" + excVar + ".type, " + cppStringLiteral(cl.types[i]) + ")";
                 }
-                out << ind(indent + 2) << (first ? "if (" : "else if (") << cond << ") {\n";
+                out << ind(contentIndent + 1) << (first ? "if (" : "else if (") << cond << ") {\n";
             }
             first = false;
-            // Pushes `excVar` onto the implicit-`__context__`-chaining
-            // stack (see `pyrt::HandledExceptionGuard`'s doc comment) for
-            // exactly the lifetime of this matched clause's `{ }` block -
-            // a `raise` executed anywhere inside it (a brand new
-            // exception, or an internal runtime error) auto-chains its
-            // `__context__` to this one, matching CPython's implicit
-            // exception-chaining semantics, with no explicit `from`
-            // needed.
-            out << ind(indent + 3) << "pyrt::HandledExceptionGuard " << nextTmp() << "(" << excVar << ");\n";
+            out << ind(contentIndent + 2) << "pyrt::HandledExceptionGuard " << nextTmp() << "(" << excVar << ");\n";
             if (!cl.bindName.empty()) {
-                // `except* Type as name:` (PEP 654) binds `name` to a real
-                // `ExceptionGroup` wrapping the caught exception, not the
-                // bare exception itself - see `wrapSingleExceptionGroup`'s
-                // doc comment for the exact (disclosed-narrowed) scope.
                 char const* wrapFn = cl.isStarred ? "pyrt::wrapSingleExceptionGroup" : "pyrt::excToVal";
-                out << ind(indent + 3) << "pyrt::Val " << vid(cl.bindName) << " = " << wrapFn << "(" << excVar << ");\n";
-                // This declaration shadows (inside this clause's own `{ }`
-                // block) the ordinary function-local `pyrt::Val` that
-                // `declareIfNeeded` already pre-declared for `bindName` at
-                // the top of the function (every `except ... as name:`
-                // name is collected into the owning scope's `locals` - see
-                // the `collectLocalsOne` call site that inserts
-                // `cl.bindName` - purely so its *type* is reserved as
-                // Dynamic/`pyrt::Val`, since the exception value itself
-                // only ever exists inside this block). The outer
-                // declaration's `__ub_<name>` flag is therefore the one
-                // `checkedRead` checks for any read of `name` inside this
-                // block, so it must be explicitly marked bound right here
-                // - it is never reached by any of the generic write-site
-                // `markBound` call sites (this is a bespoke declaration,
-                // not a `markBound`-covered assignment path).
-                markBound(scope, cl.bindName, out, indent + 3);
+                out << ind(contentIndent + 2) << "pyrt::Val " << vid(cl.bindName) << " = " << wrapFn << "(" << excVar << ");\n";
+                markBound(scope, cl.bindName, out, contentIndent + 2);
             }
-            emitBlock(scope, cl.body, out, indent + 3);
-            out << ind(indent + 2) << "}\n";
+            emitBlock(scope, cl.body, out, contentIndent + 2);
+            out << ind(contentIndent + 1) << "}\n";
         }
         if (!hadBareExcept) {
-            // No clause matched (or there were no clauses at all - a plain
-            // `try/finally` with no `except`) - propagate the exception
-            // onward (the enclosing FinallyGuard, if any, still fires as
-            // the stack unwinds past it). Outside a real `catch` handler
-            // (the `deferClauseBodies` path), there's no ambient
-            // "currently-handled exception" for a bare `throw;` to
-            // rethrow, so re-throw the stored copy explicitly instead -
-            // observably identical (same type/message/args).
+            // Rethrow unmatched exceptions; the outer capture (if a
+            // finally suite exists) will defer propagation until after it.
             std::string rethrow = deferClauseBodies ? ("throw " + excVar + ";\n") : "throw;\n";
-            out << ind(indent + 2) << (first ? rethrow : "else { " + rethrow + " }\n");
+            out << ind(contentIndent + 1) << (first ? rethrow : "else { " + rethrow + " }\n");
         }
         if (deferClauseBodies) {
-            out << ind(indent + 1) << "}\n"; // closes `if (caughtFlag)`
+            out << ind(contentIndent) << "}\n";
         } else {
-            out << ind(indent + 1) << "}\n"; // closes the `catch` block
+            out << ind(contentIndent) << "}\n";
         }
         if (s.hasElse) {
-            out << ind(indent + 1) << "if (" << okFlag << ") {\n";
-            emitBlock(scope, s.elseBody, out, indent + 2);
-            out << ind(indent + 1) << "}\n";
+            out << ind(contentIndent) << "if (" << okFlag << ") {\n";
+            emitBlock(scope, s.elseBody, out, contentIndent + 1);
+            out << ind(contentIndent) << "}\n";
         }
-        out << ind(indent) << "}\n";
+        out << ind(bodyIndent) << "}\n";
+
+        if (frame) {
+            out << ind(indent + 1) << "} catch (...) { " << frame->pendingExceptionVar
+                << " = std::current_exception(); }\n";
+            activeFinallyFrames_.pop_back();
+
+            // A jump from a pending transfer lands here; normal completion
+            // reaches the same point. The finally suite is deliberately
+            // outside the capture handler so it may await and its own
+            // control transfer has the correct lexical target.
+            out << ind(indent + 1) << frame->exitLabel << ": ;\n";
+            out << ind(indent + 1) << "{\n";
+            emitBlock(scope, s.finallyBody, out, indent + 2);
+            out << ind(indent + 1) << "}\n";
+            emitFinallyFlowDispatch(*frame, scope, out, indent + 1);
+            out << ind(indent) << "}\n";
+        }
     }
 
     void emitFor(ScopeNode* scope, Stmt const& s, std::ostringstream& out, int indent) {
@@ -5689,6 +7875,26 @@ private:
                          });
         std::string var = s.forTargets.empty() ? std::string() : vid(s.forTargets[0]);
         if (rangeFast) {
+            if (rawIntMode_ && rawIntCtypesKernel_ && rawIntTarget_ &&
+                s.forTargets[0] == rawIntTarget_->fastI64CtypesLoopVar &&
+                s.forIter->args.size() == 1 && s.forIter->args[0].value &&
+                s.forIter->args[0].value->kind == ExprKind::Name &&
+                s.forIter->args[0].value->strVal == rawIntTarget_->def->params[0].name) {
+                // The guarded c_int accumulation kernel proves its range
+                // bound fits a small positive int64 range (or is <= 0).
+                // Emit the ordinary native loop directly: no BigInt range
+                // construction or overflow-aware iterator helper per step.
+                out << ind(indent) << "{\n";
+                out << ind(indent + 1) << "for (" << var << " = 0; " << var << " < "
+                    << vid(rawIntTarget_->def->params[0].name) << "; ++" << var << ") {\n";
+                markBound(scope, s.forTargets[0], out, indent + 2);
+                loopDepth_++;
+                emitBlock(scope, s.thenBody, out, indent + 2);
+                loopDepth_--;
+                out << ind(indent + 1) << "}\n";
+                out << ind(indent) << "}\n";
+                return;
+            }
             std::vector<std::string> rawArgs;
             out << ind(indent) << "{\n";
             for (auto const& arg : s.forIter->args) {
@@ -5729,8 +7935,7 @@ private:
                     << " && pyrt::rangeHasNextI64(" << iFastT << ", " << hiI << ", " << stepI << "); "
                     << iFastT << " = pyrt::rangeNextI64(" << iFastT << ", " << stepI << ", " << doneT << ")) {\n";
                 out << ind(indent + 2) << var << " = " << iFastT << ";\n";
-                if (isBoundTracked(scope, s.forTargets[0]))
-                    out << ind(indent + 2) << ubid(s.forTargets[0]) << " = true;\n";
+                markBound(scope, s.forTargets[0], out, indent + 2);
                 out << rangeBody.str();
                 out << ind(indent + 1) << "}\n";
                 out << ind(indent) << "}\n";
@@ -5756,16 +7961,14 @@ private:
                 << " && pyrt::rangeHasNextI64(" << iFastT << ", " << hiI << ", " << stepI << "); "
                 << iFastT << " = pyrt::rangeNextI64(" << iFastT << ", " << stepI << ", " << doneT << ")) {\n";
             out << ind(indent + 3) << "pyrt::assignRangeInt(" << var << ", " << iFastT << ");\n";
-            if (isBoundTracked(scope, s.forTargets[0]))
-                out << ind(indent + 3) << ubid(s.forTargets[0]) << " = true;\n";
+            markBound(scope, s.forTargets[0], out, indent + 3);
             out << rangeBodyText;
             out << ind(indent + 2) << "}\n";
             out << ind(indent + 1) << "} else {\n";
             out << ind(indent + 2) << "for (pyrt::BigInt " << iT << " = " << loT << "; pyrt::rangeHasNext(" << iT << ", " << hiT << ", " << stepT << "); "
                 << iT << " = pyrt::BigInt::add(" << iT << ", " << stepT << ")) {\n";
             out << ind(indent + 3) << var << " = pyrt::Val::bigint_(" << iT << ");\n";
-            if (isBoundTracked(scope, s.forTargets[0]))
-                out << ind(indent + 3) << ubid(s.forTargets[0]) << " = true;\n";
+            markBound(scope, s.forTargets[0], out, indent + 3);
             out << rangeBodyText;
             out << ind(indent + 2) << "}\n";
             out << ind(indent + 1) << "}\n";
@@ -5780,10 +7983,14 @@ private:
 
         auto bindTargets = [&](std::string const& itemExpr, int ind2) {
             if (!s.forNestedTargets.empty()) {
-                std::string t = nextTmp();
-                out << ind(ind2) << "pyrt::Val " << t << " = " << itemExpr << ";\n";
-                AssignTarget wrapper; wrapper.isTuple = true; wrapper.items = cloneAssignTargets(s.forNestedTargets);
-                emitAssignTargetDestructure(scope, wrapper, t, out, ind2);
+                if (s.forNestedTargets.size() == 1) {
+                    emitAssignTargetDestructure(scope, s.forNestedTargets.front(), itemExpr, out, ind2);
+                } else {
+                    std::string t = nextTmp();
+                    out << ind(ind2) << "pyrt::Val " << t << " = " << itemExpr << ";\n";
+                    AssignTarget wrapper; wrapper.isTuple = true; wrapper.items = cloneAssignTargets(s.forNestedTargets);
+                    emitAssignTargetDestructure(scope, wrapper, t, out, ind2);
+                }
             } else if (s.forTargets.size() == 1) {
                 out << ind(ind2) << var << " = " << itemExpr << ";\n";
                 markBound(scope, s.forTargets[0], out, ind2);
@@ -5804,7 +8011,10 @@ private:
             out << ind(indent + 1) << "pyrt::Val " << asyncIterT << " = pyrt::asyncIterBuiltin(" << iterT << ");\n";
             out << ind(indent + 1) << "while (true) {\n";
             out << ind(indent + 2) << "pyrt::Val " << itemT << ";\n";
-            out << ind(indent + 2) << "try { " << itemT << " = pyrt::asyncNextBuiltin(" << asyncIterT << "); } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopAsyncIteration\") break; throw; }\n";
+            std::string nextValue = inAsyncBody_
+                ? "(co_await pyrt::awaitAsync(pyrt::asyncNextAwaitableBuiltin(" + asyncIterT + ")))"
+                : "pyrt::asyncNextBuiltin(" + asyncIterT + ")";
+            out << ind(indent + 2) << "try { " << itemT << " = " << nextValue << "; } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopAsyncIteration\") break; throw; }\n";
             bindTargets(itemT, indent + 2);
             loopDepth_++; emitBlock(scope, s.thenBody, out, indent + 2); loopDepth_--;
             out << ind(indent + 1) << "}\n";
@@ -5813,7 +8023,7 @@ private:
             out << ind(indent + 1) << "pyrt::Val " << iterObjT << " = pyrt::iterBuiltin(" << iterT << ");\n";
             out << ind(indent + 1) << "while (true) {\n";
             out << ind(indent + 2) << "pyrt::Val " << nvT << ";\n";
-            out << ind(indent + 2) << "try { " << nvT << " = pyrt::nextBuiltin(" << iterObjT << "); } catch (pyrt::PyException const& " << exT << ") { if (" << exT << ".type == \"StopIteration\") break; throw; }\n";
+            out << ind(indent + 2) << "try { " << nvT << " = pyrt::nextBuiltin(" << iterObjT << "); } catch (pyrt::PyException const& " << exT << ") { if (pyrt::excIsA(" << exT << ".type, \"StopIteration\")) break; throw; }\n";
             bindTargets(nvT, indent + 2);
             loopDepth_++; emitBlock(scope, s.thenBody, out, indent + 2); loopDepth_--;
             out << ind(indent + 1) << "}\n";
@@ -5887,30 +8097,23 @@ private:
         //     the outer name is still unshadowed, avoids this regardless
         //     of declaration order.
         //
-        // `precomputedDefaults`, when non-null (set by emitNestedFunctionDef
-        // for a closure - a lambda-hoisted or plain nested def captured as
-        // a std::function value), means each default has *already* been
-        // evaluated exactly once, at the point this specific closure
-        // instance was created, and frozen into a captured member with
-        // that same name - matching CPython's real default-evaluation
-        // timing (once, at `def`/`lambda` statement execution) instead of
-        // this engine's usual "per call" simplification (see README's
-        // disclosed narrowing). This is what makes the classic `lambda
-        // i=i: ...` loop-variable-freezing idiom work correctly for every
-        // closure instance, including ones created directly at module top
-        // level (where the free variable is a true C++ global that a
-        // lambda's `[=]` capture cannot snapshot on its own - the whole
-        // reason this precomputed-capture mechanism exists). A top-level
-        // `def` (a plain, uniquely-existing free C++ function, not a
-        // per-instantiation closure) has no equivalent "at creation time"
-        // moment to freeze into, so it keeps evaluating its defaults fresh
-        // per call, same as before - this optimization is purely additive
-        // for closures and never touches the top-level/fast-path emission.
+        // `precomputedDefaults`, when non-null, holds values evaluated in
+        // the enclosing scope when a closure is created. A plain direct
+        // module-level function instead reads persistent global slots,
+        // initialized at its source `def` statement. Thus defaults are
+        // definition-time values for both forms, not per-call
+        // reevaluations; the fallback below emits a local temporary for any
+        // function form without either storage mechanism.
         std::vector<std::string> defaultTmp(s.params.size());
         for (std::size_t i = 0; i < s.params.size(); ++i) {
             auto const& p = s.params[i];
             if (!p.defaultValue) continue;
             if (precomputedDefaults && !(*precomputedDefaults)[i].empty()) { defaultTmp[i] = (*precomputedDefaults)[i]; continue; }
+            if (fscope->topLevelStmt && i < fscope->topLevelDefaultStorage.size() &&
+                !fscope->topLevelDefaultStorage[i].empty()) {
+                defaultTmp[i] = fscope->topLevelDefaultStorage[i];
+                continue;
+            }
             Emitted dv = emitExpr(fscope->parent, p.defaultValue.get());
             std::string t = nextTmp();
             out << ind(indent) << "pyrt::Val " << t << " = " << toVal(dv) << ";\n";
@@ -6005,6 +8208,12 @@ private:
             auto const& p = s.params[i];
             out << ind(indent + 1) << "if (!" << vid(p.name) << "__got) {\n";
             if (p.defaultValue) {
+                if (fscope->topLevelStmt && !fscope->topLevelDefaultsReadyStorage.empty() &&
+                    i < fscope->topLevelDefaultStorage.size() && !fscope->topLevelDefaultStorage[i].empty()) {
+                    std::string nameError = cppStringLiteral("NameError: name '" + fscope->name + "' is not defined");
+                    out << ind(indent + 2) << "if (!" << fscope->topLevelDefaultsReadyStorage
+                        << ") pyrt::pyError(" << nameError << ");\n";
+                }
                 out << ind(indent + 2) << vid(p.name) << " = " << defaultTmp[i] << "; " << vid(p.name) << "__got = true;\n";
             } else {
                 out << ind(indent + 2) << "__missing" << (p.kwOnly ? "Kw" : "Pos") << ".push_back(" << cppStringLiteral(p.name) << ");\n";
@@ -6030,11 +8239,28 @@ private:
     // fastMode=false: the general pyrt::Val-based entry point (parameters bound
     // from __posArgs/__kwArgs via the full Python binding algorithm - supports
     // defaults/*args/**kwargs/keyword calls/recursion/closures, always correct).
-    // fastMode=true: a fn_name_fast specialized overload - parameters are
-    // already C++ function parameters (float/bool may be native; Python ints
-    // remain Val).
+    // fastMode=true: a specialized overload with C++ parameters. The ordinary
+    // `_fast` body keeps Python ints Val-boxed; a separate guarded `_i64` body
+    // is emitted with raw int64 locals only for a proven-safe shape and keeps
+    // the Val entry point as its fallback.
     void emitFunctionBody(ScopeNode* fscope, Stmt const& s, std::ostringstream& out, int indent, bool fastMode,
                            std::vector<std::string> const* precomputedDefaults = nullptr) {
+        // A nested function is a fresh Python control-flow scope even when
+        // its definition is emitted while the enclosing function is inside
+        // a loop. Do not inherit the enclosing loop depth or loop-else flags.
+        struct LoopContextRestore {
+            int& depth;
+            std::vector<std::optional<std::string>>& flags;
+            int savedDepth;
+            std::vector<std::optional<std::string>> savedFlags;
+            ~LoopContextRestore() {
+                depth = savedDepth;
+                flags = std::move(savedFlags);
+            }
+        } loopContextRestore{loopDepth_, loopElseFlags_, loopDepth_, std::move(loopElseFlags_)};
+        loopDepth_ = 0;
+        loopElseFlags_.clear();
+
         std::unordered_set<std::string> declared;
         if (fastMode) {
             for (auto const& p : s.params) declared.insert(p.name); // already real C++ parameters
@@ -6063,6 +8289,42 @@ private:
         // `next()`/`for`-iteration pull, exactly like a real Python
         // generator function call returning a not-yet-started generator
         // object.
+        if (!fastMode && fscope->isAsync && fscope->isGenerator) {
+            out << ind(indent) << "auto __asyncGenImpl = [=]() mutable -> pyrt::AsyncGenTask {\n";
+            std::unordered_set<std::string> declared2;
+            for (auto const& nm : fscope->locals) {
+                if (fscope->params.count(nm)) continue;
+                if (fscope->starArgs && nm == *fscope->starArgs) continue;
+                if (fscope->starKwargs && nm == *fscope->starKwargs) continue;
+                if (fscope->nestedFuncScope.count(nm)) {
+                    if (fscope->nestedFuncScope.at(nm)->directStmt)
+                        out << ind(indent + 1) << "pyrt::Closure " << vid(nm) << " = pyrt::Closure::make();\n";
+                    continue;
+                }
+                declareIfNeeded(fscope, nm, out, indent + 1, declared2);
+            }
+            bool savedFastMode = fastMode_;
+            SKind savedFastReturnKind = fastReturnKind_;
+            bool savedInGeneratorBody = inGeneratorBody_;
+            bool savedInAsyncBody = inAsyncBody_;
+            bool savedInAsyncGeneratorBody = inAsyncGeneratorBody_;
+            fastMode_ = false;
+            fastReturnKind_ = SKind::Dynamic;
+            inGeneratorBody_ = false;
+            inAsyncBody_ = true;
+            inAsyncGeneratorBody_ = true;
+            emitBlock(fscope, s.thenBody, out, indent + 1);
+            fastMode_ = savedFastMode;
+            fastReturnKind_ = savedFastReturnKind;
+            inGeneratorBody_ = savedInGeneratorBody;
+            inAsyncBody_ = savedInAsyncBody;
+            inAsyncGeneratorBody_ = savedInAsyncGeneratorBody;
+            out << ind(indent + 1) << "co_return;\n";
+            out << ind(indent) << "};\n";
+            out << ind(indent) << "return pyrt::makeAsyncGenerator(std::move(__asyncGenImpl), "
+                << cppStringLiteral(s.name) << ");\n";
+            return;
+        }
         if (!fastMode && fscope->isGenerator) {
             out << ind(indent) << "auto __genImpl = [=]() mutable -> pyrt::GenTask {\n";
             std::unordered_set<std::string> declared2;
@@ -6107,14 +8369,20 @@ private:
             bool savedFastMode = fastMode_;
             SKind savedFastReturnKind = fastReturnKind_;
             bool savedInGeneratorBody = inGeneratorBody_;
+            bool savedInAsyncBody = inAsyncBody_;
+            bool savedInAsyncGeneratorBody = inAsyncGeneratorBody_;
             fastMode_ = false;
             fastReturnKind_ = SKind::Dynamic;
             inGeneratorBody_ = true;
+            inAsyncBody_ = false;
+            inAsyncGeneratorBody_ = false;
             emitBlock(fscope, s.thenBody, out, indent + 1);
             fastMode_ = savedFastMode;
             fastReturnKind_ = savedFastReturnKind;
             inGeneratorBody_ = savedInGeneratorBody;
-            out << ind(indent + 1) << "co_return;\n";
+            inAsyncBody_ = savedInAsyncBody;
+            inAsyncGeneratorBody_ = savedInAsyncGeneratorBody;
+            out << ind(indent + 1) << "co_return pyrt::GenReturn{false, pyrt::Val::none()};\n";
             out << ind(indent) << "};\n";
             // Deliberately passes the LAMBDA ITSELF (uninvoked) rather
             // than `__genImpl()` - see `pyrt::makeGenIterator`'s own doc
@@ -6157,14 +8425,20 @@ private:
             }
             bool savedFastMode = fastMode_;
             SKind savedFastReturnKind = fastReturnKind_;
+            bool savedInGeneratorBody = inGeneratorBody_;
             bool savedInAsyncBody = inAsyncBody_;
+            bool savedInAsyncGeneratorBody = inAsyncGeneratorBody_;
             fastMode_ = false;
             fastReturnKind_ = SKind::Dynamic;
+            inGeneratorBody_ = false;
             inAsyncBody_ = true;
+            inAsyncGeneratorBody_ = false;
             emitBlock(fscope, s.thenBody, out, indent + 1);
             fastMode_ = savedFastMode;
             fastReturnKind_ = savedFastReturnKind;
+            inGeneratorBody_ = savedInGeneratorBody;
             inAsyncBody_ = savedInAsyncBody;
+            inAsyncGeneratorBody_ = savedInAsyncGeneratorBody;
             // Falling off the end of the body (no explicit `return`) -
             // matches real Python's implicit `return None`.
             out << ind(indent + 1) << "co_return pyrt::Val::none();\n";
@@ -6212,6 +8486,7 @@ private:
         // `inGeneratorBody_` is already false, since this function is
         // reentrant and the caller's flag value can be anything.
         bool savedInGeneratorBody = inGeneratorBody_;
+        bool savedInAsyncGeneratorBody = inAsyncGeneratorBody_;
         // Same reasoning, same save/reset/restore discipline, for a
         // non-async function/lambda/method nested inside an `async def`
         // body - see `inAsyncBody_`'s own doc comment.
@@ -6220,11 +8495,13 @@ private:
         fastReturnKind_ = fastMode ? fscope->fastReturnKind : SKind::Dynamic;
         inGeneratorBody_ = false;
         inAsyncBody_ = false;
+        inAsyncGeneratorBody_ = false;
         emitBlock(fscope, s.thenBody, out, indent);
         fastMode_ = savedFastMode;
         fastReturnKind_ = savedFastReturnKind;
         inGeneratorBody_ = savedInGeneratorBody;
         inAsyncBody_ = savedInAsyncBody;
+        inAsyncGeneratorBody_ = savedInAsyncGeneratorBody;
         if (fastMode) out << ind(indent) << "pyrt::pyError(\"RuntimeError: unreachable\");\n"; // alwaysReturns() proved every real path returns
         else out << ind(indent) << "return pyrt::Val::none();\n";
     }
@@ -6237,17 +8514,13 @@ private:
         // the enclosing code - correct per Python's def-time evaluation
         // rule), then freeze each one into the closure via an explicit
         // init-capture (`name = name`) alongside the usual blanket `[=]`.
-        // This is what gives correct once-per-creation default semantics
-        // for every closure instance (crucial for the `lambda i=i: ...`
-        // loop-variable-freezing idiom - see emitParamBinding's comment)
-        // instead of this engine's usual "re-evaluate the default fresh on
-        // every call" simplification, which a plain `[=]` capture alone
-        // cannot fix when the default reads a true C++ global (a Python
-        // module-level variable) - `[=]` only captures genuine automatic
-        // locals; capturing a global by name has no effect at all, so
-        // without this, every call would keep reading the global's
-        // current (possibly long-since-changed) live value instead of a
-        // frozen snapshot.
+        // This gives correct once-per-creation default semantics for every
+        // closure instance (crucial for the `lambda i=i: ...`
+        // loop-variable-freezing idiom - see emitParamBinding's comment).
+        // The explicit init-capture is important when a default reads a
+        // true C++ global (a Python module-level variable): `[=]` only
+        // captures automatic locals, so it cannot by itself freeze a
+        // global's value at this definition site.
         std::vector<std::string> precomputedDefaults(s.params.size());
         std::string captureList = "=";
         for (std::size_t i = 0; i < s.params.size(); ++i) {
@@ -6379,7 +8652,20 @@ private:
             << curVal << ", __a, __kw); };\n";
     }
 
+    void ensureTopLevelDefaultStorage(ScopeNode* fscope, Stmt const& s) {
+        if (fscope->topLevelDefaultStorage.size() == s.params.size()) return;
+        fscope->topLevelDefaultStorage.assign(s.params.size(), {});
+        for (std::size_t i = 0; i < s.params.size(); ++i) {
+            if (!s.params[i].defaultValue) continue;
+            fscope->topLevelDefaultStorage[i] =
+                "pyrt_generated_default_" + std::to_string(tmpCounter_++);
+            if (fscope->topLevelDefaultsReadyStorage.empty())
+                fscope->topLevelDefaultsReadyStorage = fscope->topLevelDefaultStorage[i] + "_ready";
+        }
+    }
+
     void emitTopLevelFunction(ScopeNode* fscope, Stmt const& s) {
+        ensureTopLevelDefaultStorage(fscope, s);
         protos_ << "pyrt::Val " << fid(s.name) << "(std::vector<pyrt::Val> __posArgs, std::vector<std::pair<std::string,pyrt::Val>> __kwArgs);\n";
         defs_ << "pyrt::Val " << fid(s.name) << "(std::vector<pyrt::Val> __posArgs, std::vector<std::pair<std::string,pyrt::Val>> __kwArgs) {\n";
         emitFunctionBody(fscope, s, defs_, 1, false);
@@ -6414,16 +8700,35 @@ private:
                 if (i) rawSig += ", ";
                 rawSig += "std::int64_t " + vid(s.params[i].name);
             }
+            std::string rawFfiParamName;
+            if (fscope->fastI64CtypesKernel) {
+                auto spec = ctypesFunctions_.find(fscope->fastI64CtypesFunctionKey);
+                if (spec == ctypesFunctions_.end()) {
+                    diags_.error(s.line, 1, "internal: missing ctypes signature for guarded native-int kernel");
+                } else {
+                    if (!s.params.empty()) rawSig += ", ";
+                    rawFfiParamName = nextTmp();
+                    rawSig += ctypesFunctionPointerType(spec->second) + " " + rawFfiParamName;
+                }
+            }
             rawSig += ")";
             protos_ << rawSig << ";\n";
             defs_ << rawSig << " {\n";
             bool savedRawIntMode = rawIntMode_;
+            bool savedRawCtypesKernel = rawIntCtypesKernel_;
             ScopeNode* savedRawIntTarget = rawIntTarget_;
+            auto savedRawFfiParams = std::move(rawIntFFIFunctionParams_);
+            rawIntFFIFunctionParams_.clear();
+            if (fscope->fastI64CtypesKernel && !rawFfiParamName.empty())
+                rawIntFFIFunctionParams_[fscope->fastI64CtypesFunctionKey] = rawFfiParamName;
             rawIntMode_ = true;
+            rawIntCtypesKernel_ = fscope->fastI64CtypesKernel;
             rawIntTarget_ = fscope;
             emitFunctionBody(fscope, s, defs_, 1, true);
             rawIntMode_ = savedRawIntMode;
+            rawIntCtypesKernel_ = savedRawCtypesKernel;
             rawIntTarget_ = savedRawIntTarget;
+            rawIntFFIFunctionParams_ = std::move(savedRawFfiParams);
             defs_ << "}\n\n";
         }
 
@@ -6439,14 +8744,69 @@ private:
                 fitTest += "pyrt::tryIntValI64(" + vid(param.name) + ", " + tmp + ")";
                 rawArgs.push_back(tmp);
             }
+            if (fscope->fastI64CtypesKernel && !rawArgs.empty()) {
+                // The native kernel sums one c_int result per range(n)
+                // iteration. Bound the worst-case magnitude before entering
+                // the side-effecting loop; otherwise use the generic Val body.
+                fitTest += " && " + rawArgs[0] +
+                           " <= (std::numeric_limits<std::int64_t>::max() / 2147483648LL)";
+            }
             defs_ << "    if (" << fitTest << ") {\n";
-            defs_ << "        try {\n            return ";
-            if (fscope->fastReturnKind == SKind::Int) defs_ << "pyrt::Val::integer(";
-            defs_ << fid(s.name) << "_i64(";
-            for (std::size_t i = 0; i < rawArgs.size(); ++i) { if (i) defs_ << ", "; defs_ << rawArgs[i]; }
-            defs_ << ")";
-            if (fscope->fastReturnKind == SKind::Int) defs_ << ")";
-            defs_ << ";\n        } catch (pyrt::FastIntOverflow const&) {}\n    }\n";
+            defs_ << "        try {\n";
+            auto rawCall = [&](std::string const& extraArgument) {
+                std::string call = fid(s.name) + "_i64(";
+                for (std::size_t i = 0; i < rawArgs.size(); ++i) {
+                    if (i) call += ", ";
+                    call += rawArgs[i];
+                }
+                if (!extraArgument.empty()) {
+                    if (!rawArgs.empty()) call += ", ";
+                    call += extraArgument;
+                }
+                call += ")";
+                if (fscope->fastReturnKind == SKind::Int) return "pyrt::Val::integer(" + call + ")";
+                return call;
+            };
+            if (fscope->fastI64CtypesKernel) {
+                auto spec = ctypesFunctions_.find(fscope->fastI64CtypesFunctionKey);
+                if (spec == ctypesFunctions_.end()) {
+                    diags_.error(s.line, 1, "internal: missing ctypes signature for guarded native-int kernel");
+                    defs_ << "            throw std::runtime_error(\"missing native FFI signature\");\n";
+                } else {
+                    std::string libraryValue = nextTmp();
+                    std::string functionType = nextTmp();
+                    std::string function = nextTmp();
+                    std::string signatureState = nextTmp();
+                    defs_ << "            if (" << rawArgs[0] << " > 0) {\n";
+                    defs_ << "                pyrt::Val " << libraryValue << " = pyrt::toVal("
+                          << vid(spec->second.libraryVariable) << ");\n";
+                    std::string bindingError = cppStringLiteral("RuntimeError: ctypes library binding changed after compilation");
+                    defs_ << "                if (" << libraryValue << ".k != pyrt::K::Str || *" << libraryValue
+                          << ".s != " << cppStringLiteral(spec->second.libraryPath) << ") pyrt::pyError("
+                          << bindingError << ");\n";
+                    defs_ << "                using " << functionType << " = " << ctypesFunctionPointerType(spec->second) << ";\n";
+                    defs_ << "                static " << functionType << " " << function << " = pyrt::ffi::resolve<"
+                          << functionType << ">(" << cppStringLiteral(spec->second.libraryPath) << ", "
+                          << cppStringLiteral(spec->second.symbol) << ");\n";
+                    defs_ << "                static auto " << signatureState << " = pyrt::ffi::signatureDeclarationState("
+                          << cppStringLiteral(spec->second.libraryVariable) << ", "
+                          << cppStringLiteral(spec->second.symbol) << ");\n";
+                    std::string readyError = cppStringLiteral(std::format(
+                        "TypeError: ctypes signature for '{}.{}' has not been assigned yet",
+                        spec->second.libraryVariable, spec->second.symbol));
+                    defs_ << "                if (!pyrt::ffi::signatureReady(*" << signatureState << ", "
+                          << (spec->second.hasReturnType ? "true" : "false") << ")) pyrt::pyError("
+                          << readyError << ");\n";
+                    defs_ << "                return " << rawCall(function) << ";\n";
+                    defs_ << "            }\n";
+                    // No call occurs for range(0) or range(negative), so do
+                    // not load the library or require declarations in that case.
+                    defs_ << "            return " << rawCall("nullptr") << ";\n";
+                }
+            } else {
+                defs_ << "            return " << rawCall("") << ";\n";
+            }
+            defs_ << "        } catch (pyrt::FastIntOverflow const&) {}\n    }\n";
             std::string fallback = fid(s.name) + "(std::vector<pyrt::Val>{";
             for (std::size_t i = 0; i < s.params.size(); ++i) {
                 if (i) fallback += ", ";
@@ -6489,9 +8849,11 @@ private:
     // whole body. Rebinding one of those names can change its Python type,
     // which the generic pyrt::Val entry point handles but the native
     // signature cannot. Keep such functions on the generic path. Scan
-    // explicitly rather than relying only on kind inference: walrus targets
-    // and comprehension targets are represented inside expressions and are
-    // not all part of inferTypesFixedPoint's statement-level assignment set.
+    // explicitly rather than relying only on kind inference: walrus writes
+    // are represented inside expressions and are not all part of
+    // inferTypesFixedPoint's statement-level assignment set. Comprehension
+    // iteration targets are separate-scope locals and do not rebind a
+    // same-named function parameter.
     static bool exprWritesAnyName(Expr const* e,
                                   std::unordered_set<std::string> const& names) {
         bool found = false;
@@ -6516,15 +8878,31 @@ private:
                 if (targetWritesAnyName(target, names)) return true;
             return false;
         };
+        auto targetExprsWrite = [&](std::vector<AssignTarget> const& targets) {
+            bool found = false;
+            for (auto const& target : targets)
+                walkAssignTargetExprs(target, [&](Expr const* e) { if (exprWrites(e)) found = true; });
+            return found;
+        };
+        auto targetExprWrites = [&](AssignTarget const& target) {
+            bool found = false;
+            walkAssignTargetExprs(target, [&](Expr const* e) { if (exprWrites(e)) found = true; });
+            return found;
+        };
         for (auto const& s : body) {
+            bool embeddedWrites = false;
+            forEachEmbeddedHoistedStmts(s, [&](std::vector<Stmt> const& embedded) {
+                if (!embeddedWrites && statementsWriteAnyName(embedded, names)) embeddedWrites = true;
+            });
+            if (embeddedWrites) return true;
             switch (s.kind) {
                 case StmtKind::Assign:
                     if ((!s.name.empty() && names.count(s.name)) ||
                         std::any_of(s.targets.begin(), s.targets.end(), [&](std::string const& n) { return names.count(n) != 0; }) ||
-                        targetsWrite(s.nestedTargets)) return true;
+                        targetsWrite(s.nestedTargets) || targetExprsWrite(s.nestedTargets)) return true;
                     for (auto const& ct : s.chainedTargets) {
                         if ((!ct.name.empty() && names.count(ct.name)) ||
-                            (ct.isNestedUnpack && targetWritesAnyName(ct.nestedUnpack, names))) return true;
+                            (ct.isNestedUnpack && (targetWritesAnyName(ct.nestedUnpack, names) || targetExprWrites(ct.nestedUnpack)))) return true;
                         if (exprWrites(ct.subscriptContainer.get()) || exprWrites(ct.subscriptIndex.get()) ||
                             exprWrites(ct.sliceContainer.get()) || exprWrites(ct.sliceStart.get()) ||
                             exprWrites(ct.sliceStop.get()) || exprWrites(ct.sliceStep.get()) ||
@@ -6544,12 +8922,13 @@ private:
                     break;
                 case StmtKind::For:
                     if (std::any_of(s.forTargets.begin(), s.forTargets.end(), [&](std::string const& n) { return names.count(n) != 0; }) ||
-                        targetsWrite(s.forNestedTargets) || exprWrites(s.forIter.get()) ||
+                        targetsWrite(s.forNestedTargets) || targetExprsWrite(s.forNestedTargets) || exprWrites(s.forIter.get()) ||
                         statementsWriteAnyName(s.thenBody, names) || statementsWriteAnyName(s.elseBody, names)) return true;
                     break;
                 case StmtKind::If:
                 case StmtKind::While:
-                    if (exprWrites(s.cond.get()) || statementsWriteAnyName(s.thenBody, names) ||
+                    if (exprWrites(s.cond.get()) ||
+                        statementsWriteAnyName(s.thenBody, names) ||
                         statementsWriteAnyName(s.elseBody, names)) return true;
                     break;
                 case StmtKind::Print:
@@ -6719,7 +9098,92 @@ private:
         return true;
     }
 
+    bool rawCIntKernelArgSafe(ScopeNode* scope, Expr const* expr, ScopeNode* target) {
+        if (!expr) return false;
+        switch (expr->kind) {
+            case ExprKind::IntLit: return !expr->intTooLarge;
+            case ExprKind::BoolLit: return true;
+            case ExprKind::Group: return rawCIntKernelArgSafe(scope, expr->lhs.get(), target);
+            case ExprKind::Name: {
+                ScopeNode* owner = scope;
+                while (owner && !owner->locals.count(expr->strVal) && !owner->params.count(expr->strVal))
+                    owner = owner->parent;
+                SKind kind = target->kindOf(expr->strVal);
+                return owner == target && !target->globalDecls.count(expr->strVal) &&
+                       !target->nonlocalDecls.count(expr->strVal) && !target->boxed.count(expr->strVal) &&
+                       (kind == SKind::Int || kind == SKind::Bool);
+            }
+            default: return false;
+        }
+    }
+
+    bool rawCIntKernelCallSafe(ScopeNode* scope, Expr const* expr, ScopeNode* target,
+                               std::string& functionKey) {
+        if (!expr || expr->kind != ExprKind::MethodCall || !expr->lhs ||
+            expr->lhs->kind != ExprKind::Name || !ctypesLibraries_.count(expr->lhs->strVal) ||
+            !isRootCtypesLibraryBinding(scope, expr->lhs->strVal)) return false;
+        auto spec = ctypesFunctions_.find(ctypesFunctionKey(expr->lhs->strVal, expr->strVal));
+        if (spec == ctypesFunctions_.end() || !spec->second.hasArgumentTypes ||
+            spec->second.returnType != CtypesValueType::CInt ||
+            expr->args.size() != spec->second.argumentTypes.size()) return false;
+        for (std::size_t i = 0; i < expr->args.size(); ++i) {
+            CallArg const& arg = expr->args[i];
+            if (!arg.keyword.empty() || arg.isStarArgs || arg.isStarKwargs ||
+                spec->second.argumentTypes[i] != CtypesValueType::CInt ||
+                !rawCIntKernelArgSafe(scope, arg.value.get(), target)) return false;
+        }
+        functionKey = ctypesFunctionKey(expr->lhs->strVal, expr->strVal);
+        return true;
+    }
+
+    // A narrowly-proven FFI accumulation kernel can use raw int64 loop and
+    // accumulator locals without a deoptimization-after-side-effect hazard:
+    // it is exactly `sum = 0; for i in range(n): sum += known_c_int_call(i,
+    // literals/locals); return sum`. The wrapper refuses the native path
+    // when n could make the worst-case sum overflow int64, before any native
+    // call occurs; all other inputs use the generic Val body.
+    bool rawCIntAccumulationKernelSafe(ScopeNode* target) {
+        if (!target->def || target->def->params.size() != 1 ||
+            target->fastParamKinds.size() != 1 || target->fastParamKinds[0] != SKind::Int ||
+            target->fastReturnKind != SKind::Int || target->def->thenBody.size() != 3) return false;
+        Stmt const& init = target->def->thenBody[0];
+        Stmt const& loop = target->def->thenBody[1];
+        Stmt const& ret = target->def->thenBody[2];
+        if (init.kind != StmtKind::Assign || init.name.empty() || !init.value ||
+            !init.targets.empty() || !init.nestedTargets.empty() || !init.chainedTargets.empty() ||
+            init.attrTargetObject || init.subscriptTargetContainer || init.sliceTargetContainer) return false;
+        auto initialValue = foldConstInt(init.value.get());
+        long long initialSmall = 1;
+        if (!initialValue || !initialValue->toI64(initialSmall) || initialSmall != 0 ||
+            target->kindOf(init.name) != SKind::Int) return false;
+        if (loop.kind != StmtKind::For || loop.forTargets.size() != 1 ||
+            !loop.forNestedTargets.empty() || loop.hasElse || !loop.elseBody.empty() ||
+            !loop.forIter || loop.forIter->kind != ExprKind::Call || !loop.forIter->lhs ||
+            loop.forIter->lhs->kind != ExprKind::Name || loop.forIter->lhs->strVal != "range" ||
+            loop.forIter->args.size() != 1 || !loop.forIter->args[0].keyword.empty() ||
+            loop.forIter->args[0].isStarArgs || loop.forIter->args[0].isStarKwargs ||
+            !loop.forIter->args[0].value || loop.forIter->args[0].value->kind != ExprKind::Name ||
+            loop.forIter->args[0].value->strVal != target->def->params[0].name ||
+            target->kindOf(loop.forTargets[0]) != SKind::Int || loop.thenBody.size() != 1) return false;
+        Stmt const& add = loop.thenBody[0];
+        if (add.kind != StmtKind::AugAssign || add.name != init.name || add.augOp != "+" ||
+            !add.value || add.attrTargetObject || add.subscriptTargetContainer || add.sliceTargetContainer) return false;
+        if (ret.kind != StmtKind::Return || !ret.value || ret.value->kind != ExprKind::Name ||
+            ret.value->strVal != init.name) return false;
+        std::string functionKey;
+        if (!rawCIntKernelCallSafe(target, add.value.get(), target, functionKey)) return false;
+        target->fastI64CtypesKernel = true;
+        target->fastI64CtypesFunctionKey = std::move(functionKey);
+        target->fastI64CtypesLoopVar = loop.forTargets[0];
+        target->fastI64CtypesAccumulator = init.name;
+        return true;
+    }
+
     bool canEmitFastI64Body(ScopeNode* target) {
+        target->fastI64CtypesKernel = false;
+        target->fastI64CtypesFunctionKey.clear();
+        target->fastI64CtypesLoopVar.clear();
+        target->fastI64CtypesAccumulator.clear();
         if (!target->fastEligible || !target->def || target->fastParamKinds.empty() ||
             (target->fastReturnKind != SKind::Int && target->fastReturnKind != SKind::Bool) ||
             target->starArgs || target->starKwargs || !target->nestedFuncScope.empty() ||
@@ -6733,6 +9197,7 @@ private:
         }
         inferTypesFixedPoint(target, target->def->thenBody, true);
         bool safe = rawIntBodySafe(target, target->def->thenBody, target);
+        if (!safe) safe = rawCIntAccumulationKernelSafe(target);
         for (std::size_t i = 0; i < target->def->params.size(); ++i)
             target->kinds[target->def->params[i].name] = saved[i];
         return safe;
@@ -6766,11 +9231,15 @@ private:
                 case StmtKind::Assign:
                     visitExpr(s.value.get());
                     if (s.subscriptTargetContainer) { visitExpr(s.subscriptTargetContainer.get()); visitExpr(s.subscriptTargetIndex.get()); }
-                    if (s.sliceTargetContainer) { visitExpr(s.sliceTargetContainer.get()); visitExpr(s.sliceTargetStart.get()); visitExpr(s.sliceTargetStep.get()); visitExpr(s.sliceTargetStop.get()); }
+                    if (s.sliceTargetContainer) { visitExpr(s.sliceTargetContainer.get()); visitExpr(s.sliceTargetStart.get()); visitExpr(s.sliceTargetStop.get()); visitExpr(s.sliceTargetStep.get()); }
+                    if (s.attrTargetObject) visitExpr(s.attrTargetObject.get());
                     for (auto const& ct : s.chainedTargets) {
                         visitExpr(ct.subscriptContainer.get()); visitExpr(ct.subscriptIndex.get());
                         visitExpr(ct.sliceContainer.get()); visitExpr(ct.sliceStart.get()); visitExpr(ct.sliceStop.get()); visitExpr(ct.sliceStep.get());
+                        visitExpr(ct.attrObject.get());
+                        if (ct.isNestedUnpack) walkAssignTargetExprs(ct.nestedUnpack, [&](Expr const* e) { visitExpr(e); });
                     }
+                    for (auto const& t : s.nestedTargets) walkAssignTargetExprs(t, [&](Expr const* e) { visitExpr(e); });
                     break;
                 case StmtKind::AugAssign:
                     visitExpr(s.value.get());
@@ -6785,6 +9254,7 @@ private:
                     break;
                 case StmtKind::For:
                     visitExpr(s.forIter.get());
+                    for (auto const& t : s.forNestedTargets) walkAssignTargetExprs(t, [&](Expr const* e) { visitExpr(e); });
                     scanCallsForFastPath(scope, s.thenBody, paramKinds, hasSite);
                     scanCallsForFastPath(scope, s.elseBody, paramKinds, hasSite);
                     break;
@@ -7055,24 +9525,29 @@ private:
                 target->fastParamKinds.clear();
             }
         }
-        // Keep Python-int fast paths Val-boxed per the standing acceptance
-        // criterion. The experimental guarded int64 tier is intentionally
-        // disabled; float/bool native specializations remain unaffected.
+        // Enable the guarded int64 specialization only when the entire body
+        // has a proven integer-only shape. The ordinary Val entry point stays
+        // authoritative: out-of-range inputs or arithmetic overflow fall back
+        // to it, preserving Python's arbitrary-precision results. This gives
+        // hot, statically monomorphic integer functions a native C++ body
+        // without changing the module-level representation of Python ints.
         for (auto& [name, target] : root_->nestedFuncScope)
-            target->fastI64Eligible = false;
+            target->fastI64Eligible = canEmitFastI64Body(target);
     }
 };
 
 // A `global x` declaration inside some function must guarantee `x` is a
 // real module-level variable even if it's never directly assigned at
 // module top level (e.g. a module whose globals are only ever lazily
-// initialized by a function) - so walk every scope in the whole program
-// and backfill any such name into root_->locals. Its SKind is deliberately
-// left unresolved here (defaults to Dynamic/pyrt::Val, the always-correct
-// representation for a cross-function-shared global whose type a single
-// scope's local type inference can't fully pin down anyway).
+// initialized by a function). It must also use Dynamic storage: a
+// cross-scope write can change its Python value kind independently of any
+// module-level literal assignment. Walk every function scope and record
+// those names before type inference runs.
 static void backfillGlobalDeclsToRoot(ScopeNode* root, ScopeNode* scope) {
-    for (auto const& nm : scope->globalDecls) root->locals.insert(nm);
+    for (auto const& nm : scope->globalDecls) {
+        root->locals.insert(nm);
+        root->crossScopeGlobals.insert(nm);
+    }
     for (auto* child : scope->children) backfillGlobalDeclsToRoot(root, child);
 }
 
@@ -8810,6 +11285,7 @@ void Codegen::lowerOneClass(Stmt& cls, std::vector<Stmt>& out) {
     reg.kind = StmtKind::ClassRegister;
     reg.name = className;
     reg.baseClassNames = cls.baseClassNames;
+    reg.typeParams = cls.typeParams;
     reg.line = cls.line;
     // Seeds from `@dataclass(slots=True)` (see `expandDataclass`) - an
     // explicit `__slots__ = ...` found while scanning the class body
@@ -8818,7 +11294,19 @@ void Codegen::lowerOneClass(Stmt& cls, std::vector<Stmt>& out) {
     // wins.
     reg.slotNames = cls.slotNames;
 
+    // A class suite has its own transient namespace. `global` statements
+    // redirect only the named class-body stores to module storage; method
+    // bodies remain their own function scopes and are validated separately.
+    std::unordered_set<std::string> classGlobalNames;
+    for (auto const& member : cls.classBody) {
+        if (member.kind != StmtKind::Global) continue;
+        for (auto const& name : member.targets) {
+            if (classGlobalNames.insert(name).second) reg.classGlobalNames.push_back(name);
+        }
+    }
+
     for (auto& m : cls.classBody) {
+        if (m.kind == StmtKind::Global) continue; // compile-time class-scope declaration
         if (m.kind == StmtKind::Pass) continue; // `class Foo: pass` - a common empty-class/marker-class idiom
         // A bare string-literal expression statement directly in the class
         // body (most commonly `"""docstring"""`, but any throwaway string
@@ -8829,7 +11317,8 @@ void Codegen::lowerOneClass(Stmt& cls, std::vector<Stmt>& out) {
         // is already handled by the parser's own bare-string-expression-
         // statement case.
         if (m.kind == StmtKind::ExprStmt && m.exprStmtValue &&
-            (m.exprStmtValue->kind == ExprKind::StrLit || m.exprStmtValue->kind == ExprKind::FString)) {
+            (m.exprStmtValue->kind == ExprKind::StrLit ||
+             (m.exprStmtValue->kind == ExprKind::FString && !m.exprStmtValue->isTemplateString))) {
             continue;
         }
         // A plain `NAME = value` class-level attribute (shared by every
@@ -8842,6 +11331,15 @@ void Codegen::lowerOneClass(Stmt& cls, std::vector<Stmt>& out) {
         if (m.kind == StmtKind::Assign && m.targets.empty() && m.nestedTargets.empty() &&
             !m.subscriptTargetContainer && !m.sliceTargetContainer && !m.attrTargetObject &&
             m.chainedTargets.empty() && !m.name.empty() && m.value) {
+            if (classGlobalNames.count(m.name)) {
+                // This operation stays in the ordered class-body assignment
+                // stream, but its value is stored in module scope rather than
+                // registered as a class attribute.
+                reg.classAttrNames.push_back(m.name);
+                reg.classAttrValues.push_back(std::move(m.value));
+                reg.classAttrIsGlobal.push_back(true);
+                continue;
+            }
             // `__match_args__ = ("x", "y", ...)` - recognized specially,
             // in addition to being stored as an ordinary class attribute
             // below, IF its value is a literal tuple/list of string
@@ -8901,6 +11399,7 @@ void Codegen::lowerOneClass(Stmt& cls, std::vector<Stmt>& out) {
             }
             reg.classAttrNames.push_back(m.name);
             reg.classAttrValues.push_back(std::move(m.value));
+            reg.classAttrIsGlobal.push_back(false);
             continue;
         }
         if (m.kind != StmtKind::FunctionDef) {
@@ -9168,6 +11667,26 @@ std::vector<std::string> const& Codegen::pythonSearchPaths() {
 // something real user code could ever name a function, by convention of
 // this whole engine's internal-shim-hook naming scheme.
 std::optional<std::string> Codegen::builtinShimModuleSource(std::string const& moduleName) {
+    if (moduleName == "ctypes") {
+        ctypesShimRequested_ = true;
+        return std::string(R"PYSHIM(
+# Compiler-recognized marker API for the initial native FFI subset.
+# The compiler removes argtypes/restype assignments after capturing them.
+def CDLL(name):
+    return name
+
+def WinDLL(name):
+    return name
+
+c_int = "c_int"
+c_double = "c_double"
+c_bool = "c_bool"
+c_char_p = "c_char_p"
+
+class ArgumentError(Exception):
+    pass
+)PYSHIM");
+    }
     if (moduleName == "asyncio") {
         return std::string(R"PYSHIM(
 class CancelledError(Exception):
@@ -11818,7 +14337,10 @@ bool Codegen::nameBoundAnywhereInExpr(std::string const& name, Expr const* e) {
         for (auto const& cl : e->compClauses) {
             for (auto const& t : cl.targets) if (t == name) return true;
             bool found = false;
-            for (auto const& nt : cl.nestedTargets) walkAssignTargetNames(nt, [&](std::string const& nm) { if (nm == name) found = true; });
+            for (auto const& nt : cl.nestedTargets) {
+                walkAssignTargetNames(nt, [&](std::string const& nm) { if (nm == name) found = true; });
+                walkAssignTargetExprs(nt, [&](Expr const* targetExpr) { if (nameBoundAnywhereInExpr(name, targetExpr)) found = true; });
+            }
             if (found) return true;
         }
     }
@@ -11832,11 +14354,19 @@ bool Codegen::nameBoundAnywhereInExpr(std::string const& name, Expr const* e) {
     if (nameBoundAnywhereInExpr(name, e->sliceStop.get())) return true;
     if (nameBoundAnywhereInExpr(name, e->sliceStep.get())) return true;
     if (nameBoundAnywhereInExpr(name, e->ternCond.get())) return true;
-    for (auto const& p : e->fstringParts) if (p.isExpr && nameBoundAnywhereInExpr(name, p.expr.get())) return true;
+    for (auto const& p : e->fstringParts) {
+        if (p.isExpr && nameBoundAnywhereInExpr(name, p.expr.get())) return true;
+        if (nameBoundAnywhereInExpr(name, p.formatExpr.get())) return true;
+    }
     if (nameBoundAnywhereInExpr(name, e->compElement.get())) return true;
     if (nameBoundAnywhereInExpr(name, e->compDictValue.get())) return true;
     for (auto const& cl : e->compClauses) {
         if (nameBoundAnywhereInExpr(name, cl.iter.get())) return true;
+        for (auto const& t : cl.nestedTargets) {
+            bool found = false;
+            walkAssignTargetExprs(t, [&](Expr const* targetExpr) { if (nameBoundAnywhereInExpr(name, targetExpr)) found = true; });
+            if (found) return true;
+        }
         for (auto const& c : cl.conditions) if (nameBoundAnywhereInExpr(name, c.get())) return true;
     }
     return false;
@@ -11861,7 +14391,33 @@ bool Codegen::nameBoundAnywhereInStmts(std::string const& name, std::vector<Stmt
                         if (found) return true;
                     }
                 }
-                if (nameBoundAnywhereInExpr(name, s.value.get())) return true;
+                if (nameBoundAnywhereInExpr(name, s.value.get()) ||
+                    nameBoundAnywhereInExpr(name, s.subscriptTargetContainer.get()) ||
+                    nameBoundAnywhereInExpr(name, s.subscriptTargetIndex.get()) ||
+                    nameBoundAnywhereInExpr(name, s.sliceTargetContainer.get()) ||
+                    nameBoundAnywhereInExpr(name, s.sliceTargetStart.get()) ||
+                    nameBoundAnywhereInExpr(name, s.sliceTargetStop.get()) ||
+                    nameBoundAnywhereInExpr(name, s.sliceTargetStep.get()) ||
+                    nameBoundAnywhereInExpr(name, s.attrTargetObject.get())) return true;
+                for (auto const& t : s.nestedTargets) {
+                    bool found = false;
+                    walkAssignTargetExprs(t, [&](Expr const* targetExpr) { if (nameBoundAnywhereInExpr(name, targetExpr)) found = true; });
+                    if (found) return true;
+                }
+                for (auto const& ct : s.chainedTargets) {
+                    if (nameBoundAnywhereInExpr(name, ct.subscriptContainer.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.subscriptIndex.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.sliceContainer.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.sliceStart.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.sliceStop.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.sliceStep.get()) ||
+                        nameBoundAnywhereInExpr(name, ct.attrObject.get())) return true;
+                    if (ct.isNestedUnpack) {
+                        bool found = false;
+                        walkAssignTargetExprs(ct.nestedUnpack, [&](Expr const* targetExpr) { if (nameBoundAnywhereInExpr(name, targetExpr)) found = true; });
+                        if (found) return true;
+                    }
+                }
                 break;
             }
             case StmtKind::AugAssign:
@@ -11880,6 +14436,7 @@ bool Codegen::nameBoundAnywhereInStmts(std::string const& name, std::vector<Stmt
                 for (auto const& t : s.forNestedTargets) {
                     bool found = false;
                     walkAssignTargetNames(t, [&](std::string const& nm) { if (nm == name) found = true; });
+                    walkAssignTargetExprs(t, [&](Expr const* targetExpr) { if (nameBoundAnywhereInExpr(name, targetExpr)) found = true; });
                     if (found) return true;
                 }
                 if (nameBoundAnywhereInExpr(name, s.forIter.get())) return true;
@@ -11963,7 +14520,7 @@ bool Codegen::nameBoundAnywhereInStmts(std::string const& name, std::vector<Stmt
                             return false;
                         case PatternKind::Class:
                             for (auto const& sub : p.classPositional) if (bindsName(sub)) return true;
-                            for (auto const& kv : p.classKeywords) if (bindsName(kv.second)) return true;
+                            for (auto const& kv : p.classKeywords) if (bindsName(*kv.pattern)) return true;
                             return false;
                         case PatternKind::Or:
                             for (auto const& alt : p.orAlternatives) if (bindsName(alt)) return true;
@@ -12032,11 +14589,15 @@ void Codegen::rewriteModuleAliasRefsInExpr(ExprPtr& e, std::unordered_map<std::s
     rewriteModuleAliasRefsInExpr(e->sliceStop, aliases, atLine);
     rewriteModuleAliasRefsInExpr(e->sliceStep, aliases, atLine);
     rewriteModuleAliasRefsInExpr(e->ternCond, aliases, atLine);
-    for (auto& p : e->fstringParts) if (p.isExpr) rewriteModuleAliasRefsInExpr(p.expr, aliases, atLine);
+    for (auto& p : e->fstringParts) {
+        if (p.isExpr) rewriteModuleAliasRefsInExpr(p.expr, aliases, atLine);
+        rewriteModuleAliasRefsInExpr(p.formatExpr, aliases, atLine);
+    }
     rewriteModuleAliasRefsInExpr(e->compElement, aliases, atLine);
     rewriteModuleAliasRefsInExpr(e->compDictValue, aliases, atLine);
     for (auto& cl : e->compClauses) {
         rewriteModuleAliasRefsInExpr(cl.iter, aliases, atLine);
+        for (auto& t : cl.nestedTargets) mutateAssignTargetExprs(t, [&](ExprPtr& targetExpr) { rewriteModuleAliasRefsInExpr(targetExpr, aliases, atLine); });
         for (auto& c : cl.conditions) rewriteModuleAliasRefsInExpr(c, aliases, atLine);
     }
     if (e->kind == ExprKind::Lambda) {
@@ -12069,7 +14630,10 @@ void Codegen::rewriteModuleAliasRefsInStmts(std::vector<Stmt>& stmts, std::unord
             rewriteModuleAliasRefsInExpr(ct.sliceStop, aliases, s.line);
             rewriteModuleAliasRefsInExpr(ct.sliceStep, aliases, s.line);
             rewriteModuleAliasRefsInExpr(ct.attrObject, aliases, s.line);
+            if (ct.isNestedUnpack) mutateAssignTargetExprs(ct.nestedUnpack, [&](ExprPtr& targetExpr) { rewriteModuleAliasRefsInExpr(targetExpr, aliases, s.line); });
         }
+        for (auto& t : s.nestedTargets) mutateAssignTargetExprs(t, [&](ExprPtr& targetExpr) { rewriteModuleAliasRefsInExpr(targetExpr, aliases, s.line); });
+        for (auto& t : s.forNestedTargets) mutateAssignTargetExprs(t, [&](ExprPtr& targetExpr) { rewriteModuleAliasRefsInExpr(targetExpr, aliases, s.line); });
         for (auto& a : s.args) rewriteModuleAliasRefsInExpr(a, aliases, s.line);
         for (auto& k : s.kwargs) rewriteModuleAliasRefsInExpr(k.value, aliases, s.line);
         for (auto& t : s.delTargets) rewriteModuleAliasRefsInExpr(t, aliases, s.line);
@@ -12284,11 +14848,18 @@ Codegen::ModuleInfo* Codegen::lowerOneModuleFile(std::string const& moduleName, 
             return nullptr;
         }
         std::ostringstream ss; ss << in.rdbuf(); source = ss.str();
-        // Normalize CRLF/lone-CR line endings to plain LF - see
-        // `normalizeNewlines`'s doc comment in lexer.hpp. The shim-module
-        // branch above doesn't need this (its hardcoded source text is
-        // already plain-LF C++ string literals).
-        source = normalizeNewlines(std::move(source));
+        PythonSourceDecodeResult decoded = decodePythonSource(std::move(source));
+        source = normalizeNewlines(std::move(decoded.text));
+        if (!decoded.error.empty()) {
+            DiagnosticEngine encodingDiags(absPath, source);
+            encodingDiags.error(decoded.errorLine, 1, std::move(decoded.error));
+            encodingDiags.printAll();
+            diags_.error(atLine, atCol, std::format("cannot decode imported module '{}'", absPath));
+            return nullptr;
+        }
+        // Source bytes have been decoded according to the module's PEP 263
+        // cookie before universal-newline normalization, matching the main
+        // input-file path. Builtin shim sources skip this disk-file branch.
     }
 
     DiagnosticEngine modDiags(absPath, source);
@@ -12301,6 +14872,11 @@ Codegen::ModuleInfo* Codegen::lowerOneModuleFile(std::string const& moduleName, 
     }
     Parser parser(std::move(tokens), modDiags);
     Program modProgram = parser.parseProgram();
+    if (!modDiags.hasErrors()) {
+        validateScopeDeclarations(modProgram.stmts, modDiags);
+        if (!modDiags.hasErrors()) validateReturnPlacement(modProgram.stmts, modDiags);
+        if (!modDiags.hasErrors()) validateAsyncPlacement(modProgram.stmts, modDiags);
+    }
     if (modDiags.hasErrors()) {
         modDiags.printAll();
         diags_.error(atLine, atCol, std::format("errors while compiling imported module '{}' ({}) - see above", moduleName, absPath));
@@ -12422,6 +14998,235 @@ void Codegen::lowerImports(Program& prog, std::string const& sourcePath, std::ve
     for (auto& h : hoisted) finalStmts.push_back(std::move(h));
     for (auto& s : processed) finalStmts.push_back(std::move(s));
     prog.stmts = std::move(finalStmts);
+}
+
+void Codegen::lowerCtypes(Program& prog) {
+    if (!ctypesShimRequested_) return;
+
+    ctypesLibraries_.clear();
+    ctypesLibraryLines_.clear();
+    ctypesFunctions_.clear();
+    ctypesLoaderNames_ = {"CDLL", "WinDLL"};
+    ctypesTypeAliases_ = {
+        {"c_int", CtypesValueType::CInt},
+        {"c_double", CtypesValueType::CDouble},
+        {"c_bool", CtypesValueType::CBool},
+        {"c_char_p", CtypesValueType::CCharP},
+    };
+
+    auto isFunctionConfigTarget = [](Stmt const& stmt, std::string& libraryVariable, std::string& symbol) {
+        if (stmt.kind != StmtKind::Assign || !stmt.attrTargetObject ||
+            (stmt.attrTargetName != "argtypes" && stmt.attrTargetName != "restype")) return false;
+        Expr const* functionAttribute = stmt.attrTargetObject.get();
+        if (functionAttribute->kind != ExprKind::Attribute || !functionAttribute->lhs ||
+            functionAttribute->lhs->kind != ExprKind::Name) return false;
+        libraryVariable = functionAttribute->lhs->strVal;
+        symbol = functionAttribute->strVal;
+        return true;
+    };
+
+    // `from ctypes import CDLL as load` and `from ctypes import c_int as i32`
+    // become plain forwarding assignments during import lowering. Retain
+    // only unambiguous one-assignment aliases, so later rebinding cannot
+    // silently turn a different Python callable/value into a native ABI
+    // declaration.
+    std::unordered_map<std::string, int> simpleAssignmentCounts;
+    std::unordered_map<std::string, std::string> simpleNameRhs;
+    for (Stmt const& stmt : prog.stmts) {
+        if (stmt.kind != StmtKind::Assign || stmt.name.empty() || stmt.attrTargetObject ||
+            stmt.subscriptTargetContainer || stmt.sliceTargetContainer || !stmt.targets.empty() ||
+            !stmt.nestedTargets.empty() || !stmt.chainedTargets.empty()) continue;
+        ++simpleAssignmentCounts[stmt.name];
+        if (stmt.value && stmt.value->kind == ExprKind::Name)
+            simpleNameRhs[stmt.name] = stmt.value->strVal;
+        else
+            simpleNameRhs.erase(stmt.name);
+    }
+    for (std::string const& builtin : {std::string("CDLL"), std::string("WinDLL")}) {
+        if (simpleAssignmentCounts.count(builtin)) ctypesLoaderNames_.erase(builtin);
+    }
+    for (std::string const& builtin : {std::string("c_int"), std::string("c_double"),
+                                      std::string("c_bool"), std::string("c_char_p")}) {
+        if (simpleAssignmentCounts[builtin] > 0) ctypesTypeAliases_.erase(builtin);
+    }
+    bool aliasesChanged = true;
+    while (aliasesChanged) {
+        aliasesChanged = false;
+        for (auto const& [target, source] : simpleNameRhs) {
+            if (simpleAssignmentCounts[target] != 1 || target == source) continue;
+            if (ctypesLoaderNames_.count(source) && !ctypesLoaderNames_.count(target)) {
+                ctypesLoaderNames_.insert(target);
+                aliasesChanged = true;
+            }
+            auto type = ctypesTypeAliases_.find(source);
+            if (type != ctypesTypeAliases_.end() && !ctypesTypeAliases_.count(target)) {
+                ctypesTypeAliases_.emplace(target, type->second);
+                aliasesChanged = true;
+            }
+        }
+    }
+
+    // First bind only simple, top-level CDLL/WinDLL assignments whose
+    // library path is a literal. Dynamic paths can be added with the
+    // general runtime-signature fallback in a later milestone.
+    std::unordered_map<std::string, int> libraryAssignmentCounts;
+    for (Stmt const& stmt : prog.stmts) {
+        if (stmt.kind != StmtKind::Assign || stmt.name.empty() || !stmt.value ||
+            stmt.value->kind != ExprKind::Call || !stmt.value->lhs ||
+            stmt.value->lhs->kind != ExprKind::Name ||
+            !ctypesLoaderNames_.count(stmt.value->lhs->strVal)) continue;
+        if (stmt.value->args.size() != 1 || !stmt.value->args[0].keyword.empty() ||
+            stmt.value->args[0].isStarArgs || stmt.value->args[0].isStarKwargs ||
+            !stmt.value->args[0].value || stmt.value->args[0].value->kind != ExprKind::StrLit) {
+            diags_.error(stmt.line, 1, "initial ctypes support requires CDLL/WinDLL to receive one literal library path");
+            continue;
+        }
+        std::string const& path = stmt.value->args[0].value->strVal;
+        auto [it, inserted] = ctypesLibraries_.emplace(stmt.name, path);
+        if (!inserted && it->second != path) {
+            diags_.error(stmt.line, 1, std::format("ctypes library variable '{}' is assigned more than one library path", stmt.name));
+        }
+        ctypesLibraryLines_[stmt.name] = stmt.line;
+        ++libraryAssignmentCounts[stmt.name];
+        if (libraryAssignmentCounts[stmt.name] > 1 || simpleAssignmentCounts[stmt.name] > 1) {
+            diags_.error(stmt.line, 1, std::format("ctypes library variable '{}' must be initialized once and not rebound in the initial implementation", stmt.name));
+        }
+    }
+
+    auto parseType = [&](Expr const* expr, bool allowVoid, CtypesValueType& out) {
+        if (!expr) return false;
+        if (allowVoid && expr->kind == ExprKind::NoneLit) { out = CtypesValueType::Void; return true; }
+        if (expr->kind != ExprKind::Name) return false;
+        auto type = ctypesTypeAliases_.find(expr->strVal);
+        if (type == ctypesTypeAliases_.end()) return false;
+        out = type->second;
+        return true;
+    };
+
+    for (Stmt const& stmt : prog.stmts) {
+        std::string libraryVariable, symbol;
+        if (!isFunctionConfigTarget(stmt, libraryVariable, symbol)) continue;
+        auto library = ctypesLibraries_.find(libraryVariable);
+        if (library == ctypesLibraries_.end()) {
+            diags_.error(stmt.line, 1, std::format(
+                "initial ctypes support requires '{}' to be a top-level variable created by CDLL/WinDLL with a literal path", libraryVariable));
+            continue;
+        }
+        auto& spec = ctypesFunctions_[ctypesFunctionKey(libraryVariable, symbol)];
+        spec.libraryVariable = libraryVariable;
+        spec.libraryPath = library->second;
+        spec.symbol = symbol;
+        spec.libraryLine = ctypesLibraryLines_[libraryVariable];
+        if (stmt.line <= spec.libraryLine) {
+            diags_.error(stmt.line, 1, std::format("ctypes signature for '{}.{}' must be assigned after its CDLL/WinDLL library binding", libraryVariable, symbol));
+            continue;
+        }
+        if (stmt.attrTargetName == "argtypes") {
+            if (spec.hasArgumentTypes) {
+                diags_.error(stmt.line, 1, std::format("ctypes argtypes for '{}.{}' may only be assigned once in the initial implementation", libraryVariable, symbol));
+                continue;
+            }
+            if (!stmt.value || (stmt.value->kind != ExprKind::ListLit && stmt.value->kind != ExprKind::TupleLit)) {
+                diags_.error(stmt.line, 1, "initial ctypes support requires argtypes to be a literal list or tuple of c_int, c_double, c_bool, or c_char_p");
+                continue;
+            }
+            bool valid = true;
+            for (auto const& item : stmt.value->elements) {
+                CtypesValueType type;
+                if (!parseType(item.get(), false, type)) {
+                    diags_.error(stmt.line, 1, "initial ctypes support only accepts c_int, c_double, c_bool, or c_char_p in argtypes");
+                    valid = false;
+                    break;
+                }
+                spec.argumentTypes.push_back(type);
+            }
+            spec.hasArgumentTypes = valid;
+        } else {
+            if (spec.hasReturnType) {
+                diags_.error(stmt.line, 1, std::format("ctypes restype for '{}.{}' may only be assigned once in the initial implementation", libraryVariable, symbol));
+                continue;
+            }
+            CtypesValueType type;
+            if (!parseType(stmt.value.get(), true, type)) {
+                diags_.error(stmt.line, 1, "initial ctypes support only accepts c_int, c_double, c_bool, c_char_p, or None as restype");
+                continue;
+            }
+            spec.returnType = type;
+            spec.hasReturnType = true;
+        }
+    }
+
+    std::function<void(std::vector<Stmt> const&, bool)> rejectNestedConfigs =
+        [&](std::vector<Stmt> const& stmts, bool directTopLevel) {
+            for (Stmt const& stmt : stmts) {
+                std::string libraryVariable, symbol;
+                if (!directTopLevel && isFunctionConfigTarget(stmt, libraryVariable, symbol)) {
+                    diags_.error(stmt.line, 1, "initial ctypes argtypes/restype declarations must be direct module-level statements");
+                }
+                auto visit = [&](std::vector<Stmt> const& body) { rejectNestedConfigs(body, false); };
+                switch (stmt.kind) {
+                    case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    case StmtKind::FunctionDef: case StmtKind::With:
+                        visit(stmt.thenBody);
+                        visit(stmt.elseBody);
+                        break;
+                    case StmtKind::Try:
+                        visit(stmt.thenBody);
+                        for (auto const& clause : stmt.exceptClauses) visit(clause.body);
+                        visit(stmt.elseBody);
+                        visit(stmt.finallyBody);
+                        break;
+                    case StmtKind::Match:
+                        for (auto const& matchCase : stmt.matchCases) visit(matchCase.body);
+                        break;
+                    case StmtKind::ClassDef:
+                        visit(stmt.classBody);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        };
+    rejectNestedConfigs(prog.stmts, true);
+
+    // Replace supported ABI assignments with a tiny runtime marker. The
+    // signature itself is frozen at compile time, but the marker preserves
+    // source execution order: a function called before its declarations
+    // runs receives a clear runtime TypeError instead of an ABI guess.
+    auto makeMarkerStmt = [](Stmt const& source, std::string const& libraryVariable,
+                             std::string const& symbol, std::string const& field) {
+        Stmt marker;
+        marker.kind = StmtKind::ExprStmt;
+        marker.line = source.line;
+        auto call = std::make_unique<Expr>();
+        call->kind = ExprKind::Call;
+        call->line = source.line;
+        call->lhs = std::make_unique<Expr>();
+        call->lhs->kind = ExprKind::Name;
+        call->lhs->strVal = "__pytocppiler_ctypes_signature_marker__";
+        call->lhs->line = source.line;
+        for (std::string const* value : {&libraryVariable, &symbol, &field}) {
+            CallArg arg;
+            arg.value = std::make_unique<Expr>();
+            arg.value->kind = ExprKind::StrLit;
+            arg.value->strVal = *value;
+            arg.value->line = source.line;
+            call->args.push_back(std::move(arg));
+        }
+        marker.exprStmtValue = std::move(call);
+        return marker;
+    };
+    std::vector<Stmt> filtered;
+    filtered.reserve(prog.stmts.size());
+    for (auto& stmt : prog.stmts) {
+        std::string libraryVariable, symbol;
+        if (isFunctionConfigTarget(stmt, libraryVariable, symbol) && ctypesLibraries_.count(libraryVariable)) {
+            filtered.push_back(makeMarkerStmt(stmt, libraryVariable, symbol, stmt.attrTargetName));
+            continue;
+        }
+        filtered.push_back(std::move(stmt));
+    }
+    prog.stmts = std::move(filtered);
 }
 
 // Pre-pass, run before any scope/type/codegen analysis (see run()):
@@ -12863,7 +15668,7 @@ void Codegen::collectPatternNames(Pattern const& pat, std::unordered_set<std::st
             return;
         case PatternKind::Class:
             for (auto const& sub : pat.classPositional) collectPatternNames(sub, names);
-            for (auto const& kv : pat.classKeywords) collectPatternNames(kv.second, names);
+            for (auto const& kv : pat.classKeywords) collectPatternNames(*kv.pattern, names);
             return;
         case PatternKind::Or:
             for (auto const& alt : pat.orAlternatives) collectPatternNames(alt, names);
@@ -13132,8 +15937,8 @@ std::vector<Stmt> Codegen::compilePatternMatch(Pattern& pat, std::string const& 
                 PatternCont prevCont = innerCont;
                 innerCont = [this, temp, subjectVar, &pat, kwIdx, prevCont, line](PatternBinds const& b) -> std::vector<Stmt> {
                     std::vector<Stmt> out;
-                    out.push_back(mkAssignStmt(temp, mkAttribute(mkName(subjectVar, line), pat.classKeywords[kwIdx].first, line), line));
-                    auto sub = compilePatternMatch(pat.classKeywords[kwIdx].second, temp, b, prevCont, line);
+                    out.push_back(mkAssignStmt(temp, mkAttribute(mkName(subjectVar, line), pat.classKeywords[kwIdx].name, line), line));
+                    auto sub = compilePatternMatch(*pat.classKeywords[kwIdx].pattern, temp, b, prevCont, line);
                     for (auto& st : sub) out.push_back(std::move(st));
                     return out;
                 };
@@ -13344,8 +16149,1043 @@ void Codegen::lowerClasses(Program& prog) {
     prog.stmts = std::move(newStmts);
 }
 
+void Codegen::validateScopeDeclarations(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags) {
+    enum class ScopeKind { Module, Function, Class };
+    enum class EventKind { Use, Assignment };
+    struct Event {
+        std::string name;
+        EventKind kind;
+        int line;
+        int col;
+    };
+    struct Directive {
+        std::string name;
+        bool nonlocal;
+        int line;
+        int col;
+    };
+    struct Symbols {
+        std::unordered_set<std::string> locals;
+        std::unordered_set<std::string> params;
+        std::unordered_set<std::string> globals;
+        std::unordered_set<std::string> nonlocals;
+        std::unordered_set<std::string> annotations;
+    };
+
+    auto positionBefore = [](int lineA, int colA, int lineB, int colB) {
+        return lineA < lineB || (lineA == lineB && colA < colB);
+    };
+    auto eventLess = [&](Event const& a, Event const& b) {
+        if (a.line != b.line) return a.line < b.line;
+        return a.col < b.col;
+    };
+    auto directiveLess = [&](Directive const& a, Directive const& b) {
+        if (a.line != b.line) return a.line < b.line;
+        return a.col < b.col;
+    };
+
+    std::function<void(Expr const*, std::vector<Event>&)> addExprEvents;
+    std::function<void(Expr const*, std::vector<Event>&)> addWalrusEvents;
+    auto addUse = [&](Expr const* e, std::vector<Event>& events) {
+        if (e && e->kind == ExprKind::Name)
+            events.push_back({e->strVal, EventKind::Use, e->line, e->col});
+    };
+    addWalrusEvents = [&](Expr const* e, std::vector<Event>& events) {
+        if (!e) return;
+        if (e->kind == ExprKind::Walrus) {
+            events.push_back({e->strVal, EventKind::Assignment, e->line, e->col});
+            addWalrusEvents(e->rhs.get(), events);
+            return;
+        }
+        switch (e->kind) {
+            case ExprKind::IntLit: case ExprKind::FloatLit: case ExprKind::ComplexLit:
+            case ExprKind::StrLit: case ExprKind::BytesLit: case ExprKind::BoolLit:
+            case ExprKind::NoneLit: case ExprKind::EllipsisLit: case ExprKind::StreamRef:
+            case ExprKind::Name:
+                return;
+            case ExprKind::Lambda:
+                // Defaults execute where the lambda is created; the body is
+                // a distinct code block and cannot contain a declaration stmt.
+                for (auto const& param : e->lambdaParams) addWalrusEvents(param.defaultValue.get(), events);
+                return;
+            case ExprKind::ListLit: case ExprKind::TupleLit: case ExprKind::SetLit:
+                for (auto const& item : e->elements) addWalrusEvents(item.get(), events);
+                return;
+            case ExprKind::DictLit:
+                for (auto const& key : e->keys) addWalrusEvents(key.get(), events);
+                for (auto const& value : e->elements) addWalrusEvents(value.get(), events);
+                return;
+            case ExprKind::Unary: case ExprKind::Group:
+            case ExprKind::Attribute: case ExprKind::Starred:
+                addWalrusEvents(e->lhs.get(), events);
+                return;
+            case ExprKind::Binary: case ExprKind::BoolOp:
+                addWalrusEvents(e->lhs.get(), events);
+                addWalrusEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Compare:
+                for (auto const& operand : e->compareOperands) addWalrusEvents(operand.get(), events);
+                return;
+            case ExprKind::Call: case ExprKind::MethodCall:
+                addWalrusEvents(e->lhs.get(), events);
+                for (auto const& arg : e->args) addWalrusEvents(arg.value.get(), events);
+                return;
+            case ExprKind::Subscript:
+                addWalrusEvents(e->lhs.get(), events);
+                if (e->isSlice) {
+                    addWalrusEvents(e->sliceStart.get(), events);
+                    addWalrusEvents(e->sliceStop.get(), events);
+                    addWalrusEvents(e->sliceStep.get(), events);
+                } else addWalrusEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Slice:
+                addWalrusEvents(e->sliceStart.get(), events);
+                addWalrusEvents(e->sliceStop.get(), events);
+                addWalrusEvents(e->sliceStep.get(), events);
+                return;
+            case ExprKind::FString:
+                for (auto const& part : e->fstringParts) {
+                    if (part.isExpr) addWalrusEvents(part.expr.get(), events);
+                    addWalrusEvents(part.formatExpr.get(), events);
+                }
+                return;
+            case ExprKind::Ternary:
+                addWalrusEvents(e->ternCond.get(), events);
+                addWalrusEvents(e->lhs.get(), events);
+                addWalrusEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Walrus:
+                return; // handled before the switch
+            case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
+                for (auto const& clause : e->compClauses) {
+                    addWalrusEvents(clause.iter.get(), events);
+                    for (auto const& condition : clause.conditions) addWalrusEvents(condition.get(), events);
+                }
+                addWalrusEvents(e->compElement.get(), events);
+                addWalrusEvents(e->compDictValue.get(), events);
+                return;
+            case ExprKind::Yield:
+                addWalrusEvents(e->lhs.get(), events);
+                return;
+        }
+    };
+    addExprEvents = [&](Expr const* e, std::vector<Event>& events) {
+        if (!e) return;
+        if (e->kind == ExprKind::Name) {
+            addUse(e, events);
+            return;
+        }
+        if (e->kind == ExprKind::Walrus) {
+            events.push_back({e->strVal, EventKind::Assignment, e->line, e->col});
+            addExprEvents(e->rhs.get(), events);
+            return;
+        }
+        switch (e->kind) {
+            case ExprKind::IntLit: case ExprKind::FloatLit: case ExprKind::ComplexLit:
+            case ExprKind::StrLit: case ExprKind::BytesLit: case ExprKind::BoolLit:
+            case ExprKind::NoneLit: case ExprKind::EllipsisLit: case ExprKind::StreamRef:
+            case ExprKind::Name:
+                return;
+            case ExprKind::Lambda:
+                for (auto const& param : e->lambdaParams) addExprEvents(param.defaultValue.get(), events);
+                return;
+            case ExprKind::ListLit: case ExprKind::TupleLit: case ExprKind::SetLit:
+                for (auto const& item : e->elements) addExprEvents(item.get(), events);
+                return;
+            case ExprKind::DictLit:
+                for (auto const& key : e->keys) addExprEvents(key.get(), events);
+                for (auto const& value : e->elements) addExprEvents(value.get(), events);
+                return;
+            case ExprKind::Unary: case ExprKind::Group:
+            case ExprKind::Attribute: case ExprKind::Starred:
+                addExprEvents(e->lhs.get(), events);
+                return;
+            case ExprKind::Binary: case ExprKind::BoolOp:
+                addExprEvents(e->lhs.get(), events);
+                addExprEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Compare:
+                for (auto const& operand : e->compareOperands) addExprEvents(operand.get(), events);
+                return;
+            case ExprKind::Call: case ExprKind::MethodCall:
+                addExprEvents(e->lhs.get(), events);
+                for (auto const& arg : e->args) addExprEvents(arg.value.get(), events);
+                return;
+            case ExprKind::Subscript:
+                addExprEvents(e->lhs.get(), events);
+                if (e->isSlice) {
+                    addExprEvents(e->sliceStart.get(), events);
+                    addExprEvents(e->sliceStop.get(), events);
+                    addExprEvents(e->sliceStep.get(), events);
+                } else addExprEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Slice:
+                addExprEvents(e->sliceStart.get(), events);
+                addExprEvents(e->sliceStop.get(), events);
+                addExprEvents(e->sliceStep.get(), events);
+                return;
+            case ExprKind::FString:
+                for (auto const& part : e->fstringParts) {
+                    if (part.isExpr) addExprEvents(part.expr.get(), events);
+                    addExprEvents(part.formatExpr.get(), events);
+                }
+                return;
+            case ExprKind::Ternary:
+                addExprEvents(e->ternCond.get(), events);
+                addExprEvents(e->lhs.get(), events);
+                addExprEvents(e->rhs.get(), events);
+                return;
+            case ExprKind::Walrus:
+                return; // handled before the switch
+            case ExprKind::ListComp: case ExprKind::SetComp: case ExprKind::DictComp:
+                // CPython evaluates only the outermost iterable in the
+                // containing block. The comprehension body has its own
+                // implicit scope; walrus targets there still bind outward.
+                if (!e->compClauses.empty()) addExprEvents(e->compClauses.front().iter.get(), events);
+                for (std::size_t ci = 0; ci < e->compClauses.size(); ++ci) {
+                    auto const& clause = e->compClauses[ci];
+                    if (ci > 0) addWalrusEvents(clause.iter.get(), events);
+                    for (auto const& condition : clause.conditions) addWalrusEvents(condition.get(), events);
+                }
+                addWalrusEvents(e->compElement.get(), events);
+                addWalrusEvents(e->compDictValue.get(), events);
+                return;
+            case ExprKind::Yield:
+                addExprEvents(e->lhs.get(), events);
+                return;
+        }
+    };
+
+    std::function<void(std::vector<Stmt> const&, Symbols&)> collectDirectives;
+    collectDirectives = [&](std::vector<Stmt> const& body, Symbols& symbols) {
+        for (auto const& stmt : body) {
+            switch (stmt.kind) {
+                case StmtKind::Global:
+                    for (auto const& name : stmt.targets) symbols.globals.insert(name);
+                    break;
+                case StmtKind::Nonlocal:
+                    for (auto const& name : stmt.targets) symbols.nonlocals.insert(name);
+                    break;
+                case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    collectDirectives(stmt.thenBody, symbols);
+                    collectDirectives(stmt.elseBody, symbols);
+                    break;
+                case StmtKind::Try:
+                    collectDirectives(stmt.thenBody, symbols);
+                    for (auto const& clause : stmt.exceptClauses) collectDirectives(clause.body, symbols);
+                    collectDirectives(stmt.elseBody, symbols);
+                    collectDirectives(stmt.finallyBody, symbols);
+                    break;
+                case StmtKind::With:
+                    collectDirectives(stmt.thenBody, symbols);
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases) collectDirectives(clause.body, symbols);
+                    break;
+                case StmtKind::FunctionDef: case StmtKind::ClassDef:
+                    break; // a nested code block owns its own declarations
+                default:
+                    break;
+            }
+        }
+    };
+
+    std::function<void(std::vector<Stmt> const&, Symbols&)> collectBindings;
+    collectBindings = [&](std::vector<Stmt> const& body, Symbols& symbols) {
+        auto addLocal = [&](std::string const& name) {
+            if (!name.empty() && !symbols.globals.count(name) && !symbols.nonlocals.count(name))
+                symbols.locals.insert(name);
+        };
+        auto addTargetNames = [&](AssignTarget const& target) {
+            walkAssignTargetNames(target, addLocal);
+        };
+        auto addStatementWalruses = [&](Stmt const& stmt) {
+            forEachExprOfStmt(stmt, [&](Expr const* expr) {
+                walkWalrusTargets(expr, addLocal);
+            });
+            for (auto const& decorator : stmt.decorators) walkWalrusTargets(decorator.get(), addLocal);
+            for (auto const& item : stmt.withItems) walkWalrusTargets(item.contextExpr.get(), addLocal);
+            walkWalrusTargets(stmt.matchSubject.get(), addLocal);
+            for (auto const& clause : stmt.matchCases) walkWalrusTargets(clause.guard.get(), addLocal);
+        };
+
+        for (auto const& stmt : body) {
+            addStatementWalruses(stmt);
+            switch (stmt.kind) {
+                case StmtKind::Assign:
+                    if (!stmt.nestedTargets.empty()) for (auto const& target : stmt.nestedTargets) addTargetNames(target);
+                    else if (!stmt.targets.empty()) for (auto const& name : stmt.targets) addLocal(name);
+                    else addLocal(stmt.name);
+                    for (auto const& target : stmt.chainedTargets) {
+                        addLocal(target.name);
+                        if (target.isNestedUnpack) addTargetNames(target.nestedUnpack);
+                    }
+                    if (stmt.typeHint && !stmt.name.empty()) symbols.annotations.insert(stmt.name);
+                    break;
+                case StmtKind::AugAssign:
+                    addLocal(stmt.name);
+                    break;
+                case StmtKind::For:
+                    for (auto const& name : stmt.forTargets) addLocal(name);
+                    for (auto const& target : stmt.forNestedTargets) addTargetNames(target);
+                    collectBindings(stmt.thenBody, symbols);
+                    collectBindings(stmt.elseBody, symbols);
+                    break;
+                case StmtKind::If: case StmtKind::While:
+                    collectBindings(stmt.thenBody, symbols);
+                    collectBindings(stmt.elseBody, symbols);
+                    break;
+                case StmtKind::FunctionDef:
+                    addLocal(stmt.name);
+                    break;
+                case StmtKind::ClassDef:
+                    addLocal(stmt.name);
+                    break;
+                case StmtKind::Try:
+                    collectBindings(stmt.thenBody, symbols);
+                    for (auto const& clause : stmt.exceptClauses) {
+                        addLocal(clause.bindName);
+                        collectBindings(clause.body, symbols);
+                    }
+                    collectBindings(stmt.elseBody, symbols);
+                    collectBindings(stmt.finallyBody, symbols);
+                    break;
+                case StmtKind::With:
+                    for (auto const& item : stmt.withItems) if (item.hasAs) addLocal(item.asName);
+                    collectBindings(stmt.thenBody, symbols);
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases) {
+                        std::unordered_set<std::string> names;
+                        collectPatternNames(clause.pattern, names);
+                        for (auto const& name : names) addLocal(name);
+                        collectBindings(clause.body, symbols);
+                    }
+                    break;
+                case StmtKind::Import:
+                    for (auto const& alias : stmt.importModules) {
+                        std::string bound = alias.asname;
+                        if (bound.empty()) {
+                            std::size_t dot = alias.name.find('.');
+                            bound = alias.name.substr(0, dot);
+                        }
+                        addLocal(bound);
+                    }
+                    break;
+                case StmtKind::ImportFrom:
+                    if (!stmt.importIsStar)
+                        for (auto const& alias : stmt.importNames)
+                            addLocal(alias.asname.empty() ? alias.name : alias.asname);
+                    break;
+                case StmtKind::Del:
+                    for (auto const& target : stmt.delTargets) {
+                        std::function<void(Expr const*)> addDeletedName = [&](Expr const* expr) {
+                            if (!expr) return;
+                            if (expr->kind == ExprKind::Name) { addLocal(expr->strVal); return; }
+                            if (expr->kind == ExprKind::TupleLit || expr->kind == ExprKind::ListLit) {
+                                for (auto const& item : expr->elements) addDeletedName(item.get());
+                            }
+                        };
+                        addDeletedName(target.get());
+                    }
+                    break;
+                case StmtKind::Pass:
+                    if (stmt.isBareAnnotation && !stmt.name.empty()) {
+                        symbols.annotations.insert(stmt.name);
+                        addLocal(stmt.name);
+                    }
+                    break;
+                case StmtKind::Global: case StmtKind::Nonlocal:
+                    break;
+                case StmtKind::Print: case StmtKind::Return: case StmtKind::ExprStmt:
+                case StmtKind::Assert: case StmtKind::Raise: case StmtKind::Break:
+                case StmtKind::Continue: case StmtKind::ClassRegister:
+                    break;
+            }
+        }
+    };
+
+    std::function<void(Expr const*, std::vector<Event>&)> addTargetExprReads = [&](Expr const* expr, std::vector<Event>& events) {
+        addExprEvents(expr, events);
+    };
+    std::function<void(Expr const*, std::vector<Event>&)> addDeleteTargetEvents = [&](Expr const* expr, std::vector<Event>& events) {
+        if (!expr) return;
+        if (expr->kind == ExprKind::Name) {
+            events.push_back({expr->strVal, EventKind::Assignment, expr->line, expr->col});
+            return;
+        }
+        if (expr->kind == ExprKind::TupleLit || expr->kind == ExprKind::ListLit) {
+            for (auto const& item : expr->elements) addDeleteTargetEvents(item.get(), events);
+            return;
+        }
+        if (expr->kind == ExprKind::Attribute) {
+            addExprEvents(expr->lhs.get(), events);
+            return;
+        }
+        if (expr->kind == ExprKind::Subscript) {
+            addExprEvents(expr->lhs.get(), events);
+            if (expr->isSlice) {
+                addExprEvents(expr->sliceStart.get(), events);
+                addExprEvents(expr->sliceStop.get(), events);
+                addExprEvents(expr->sliceStep.get(), events);
+            } else addExprEvents(expr->rhs.get(), events);
+            return;
+        }
+        addExprEvents(expr, events);
+    };
+
+    std::function<void(std::vector<Stmt> const&, std::vector<Event>&, std::vector<Directive>&)> collectEvents;
+    collectEvents = [&](std::vector<Stmt> const& body, std::vector<Event>& events, std::vector<Directive>& directives) {
+        auto assignment = [&](std::string const& name, int line, int col) {
+            if (!name.empty()) events.push_back({name, EventKind::Assignment, line, col});
+        };
+        auto targetAddressReads = [&](AssignTarget const& target) {
+            walkAssignTargetExprs(target, [&](Expr const* expr) { addTargetExprReads(expr, events); });
+        };
+        for (auto const& stmt : body) {
+            switch (stmt.kind) {
+                case StmtKind::Global:
+                case StmtKind::Nonlocal:
+                    for (auto const& name : stmt.targets)
+                        directives.push_back({name, stmt.kind == StmtKind::Nonlocal, stmt.line, stmt.col});
+                    break;
+                case StmtKind::Assign:
+                    forEachExprOfStmt(stmt, [&](Expr const* expr) { addExprEvents(expr, events); });
+                    if (!stmt.decorators.empty()) for (auto const& decorator : stmt.decorators) addExprEvents(decorator.get(), events);
+                    if (stmt.isBareAnnotation && !stmt.name.empty())
+                        events.push_back({stmt.name, EventKind::Assignment, stmt.line, stmt.col});
+                    else if (!stmt.nestedTargets.empty()) {
+                        for (auto const& target : stmt.nestedTargets) {
+                            walkAssignTargetNames(target, [&](std::string const& name) { assignment(name, stmt.line, stmt.col); });
+                            targetAddressReads(target);
+                        }
+                    } else if (!stmt.targets.empty()) {
+                        for (auto const& name : stmt.targets) assignment(name, stmt.line, stmt.col);
+                    } else assignment(stmt.name, stmt.line, stmt.col);
+                    for (auto const& target : stmt.chainedTargets) {
+                        assignment(target.name, stmt.line, stmt.col);
+                        if (target.isNestedUnpack) {
+                            walkAssignTargetNames(target.nestedUnpack, [&](std::string const& name) { assignment(name, stmt.line, stmt.col); });
+                            targetAddressReads(target.nestedUnpack);
+                        }
+                    }
+                    break;
+                case StmtKind::AugAssign:
+                    forEachExprOfStmt(stmt, [&](Expr const* expr) { addExprEvents(expr, events); });
+                    assignment(stmt.name, stmt.line, stmt.col);
+                    break;
+                case StmtKind::If:
+                    addExprEvents(stmt.cond.get(), events);
+                    collectEvents(stmt.thenBody, events, directives);
+                    collectEvents(stmt.elseBody, events, directives);
+                    break;
+                case StmtKind::For:
+                    addExprEvents(stmt.forIter.get(), events);
+                    for (auto const& name : stmt.forTargets) assignment(name, stmt.line, stmt.col);
+                    for (auto const& target : stmt.forNestedTargets) {
+                        walkAssignTargetNames(target, [&](std::string const& name) { assignment(name, stmt.line, stmt.col); });
+                        targetAddressReads(target);
+                    }
+                    collectEvents(stmt.thenBody, events, directives);
+                    collectEvents(stmt.elseBody, events, directives);
+                    break;
+                case StmtKind::While:
+                    addExprEvents(stmt.cond.get(), events);
+                    collectEvents(stmt.thenBody, events, directives);
+                    collectEvents(stmt.elseBody, events, directives);
+                    break;
+                case StmtKind::FunctionDef:
+                    for (auto const& decorator : stmt.decorators) addExprEvents(decorator.get(), events);
+                    for (auto const& param : stmt.params) addExprEvents(param.defaultValue.get(), events);
+                    assignment(stmt.name, stmt.line, stmt.col);
+                    break; // defaults/decorators execute here; the body is another scope
+                case StmtKind::ClassDef:
+                    for (auto const& decorator : stmt.decorators) addExprEvents(decorator.get(), events);
+                    for (auto const& base : stmt.baseClassNames)
+                        events.push_back({base, EventKind::Use, stmt.line, stmt.col});
+                    assignment(stmt.name, stmt.line, stmt.col);
+                    break; // the class suite is another scope
+                case StmtKind::Return:
+                    addExprEvents(stmt.value.get(), events);
+                    break;
+                case StmtKind::Print:
+                case StmtKind::ExprStmt:
+                case StmtKind::Assert:
+                case StmtKind::Raise:
+                    forEachExprOfStmt(stmt, [&](Expr const* expr) { addExprEvents(expr, events); });
+                    addExprEvents(stmt.raiseFromValue.get(), events);
+                    break;
+                case StmtKind::Del:
+                    for (auto const& target : stmt.delTargets) addDeleteTargetEvents(target.get(), events);
+                    break;
+                case StmtKind::Try:
+                    collectEvents(stmt.thenBody, events, directives);
+                    for (auto const& clause : stmt.exceptClauses) {
+                        for (auto const& type : clause.types)
+                            events.push_back({type, EventKind::Use, clause.line, clause.col});
+                        assignment(clause.bindName, clause.line, clause.col);
+                        collectEvents(clause.body, events, directives);
+                    }
+                    collectEvents(stmt.elseBody, events, directives);
+                    collectEvents(stmt.finallyBody, events, directives);
+                    break;
+                case StmtKind::With:
+                    for (auto const& item : stmt.withItems) {
+                        addExprEvents(item.contextExpr.get(), events);
+                        if (item.hasAs) assignment(item.asName, stmt.line, stmt.col);
+                    }
+                    collectEvents(stmt.thenBody, events, directives);
+                    break;
+                case StmtKind::Match:
+                    addExprEvents(stmt.matchSubject.get(), events);
+                    for (auto const& clause : stmt.matchCases) {
+                        std::unordered_set<std::string> names;
+                        collectPatternNames(clause.pattern, names);
+                        for (auto const& name : names) assignment(name, clause.line, clause.col);
+                        addExprEvents(clause.guard.get(), events);
+                        collectEvents(clause.body, events, directives);
+                    }
+                    break;
+                case StmtKind::Import: case StmtKind::ImportFrom:
+                    // Import bindings have their own symbol-table flag in
+                    // CPython; a later global/nonlocal declaration is legal.
+                    break;
+                case StmtKind::Pass:
+                case StmtKind::Break: case StmtKind::Continue:
+                case StmtKind::ClassRegister:
+                    break;
+            }
+        }
+    };
+
+    std::function<void(std::vector<Stmt> const&, ScopeKind, std::vector<Symbols const*>, Stmt const*)> analyzeScope;
+    analyzeScope = [&](std::vector<Stmt> const& body, ScopeKind kind,
+                       std::vector<Symbols const*> enclosingFunctions, Stmt const* functionDef) {
+        Symbols symbols;
+        if (kind == ScopeKind::Function && functionDef) {
+            for (auto const& param : functionDef->params) {
+                symbols.params.insert(param.name);
+                symbols.locals.insert(param.name);
+            }
+            if (functionDef->starArgsName) {
+                symbols.params.insert(*functionDef->starArgsName);
+                symbols.locals.insert(*functionDef->starArgsName);
+            }
+            if (functionDef->starKwargsName) {
+                symbols.params.insert(*functionDef->starKwargsName);
+                symbols.locals.insert(*functionDef->starKwargsName);
+            }
+        }
+        collectDirectives(body, symbols);
+        collectBindings(body, symbols);
+
+        std::vector<Event> events;
+        std::vector<Directive> directives;
+        collectEvents(body, events, directives);
+        std::stable_sort(events.begin(), events.end(), eventLess);
+        std::stable_sort(directives.begin(), directives.end(), directiveLess);
+
+        std::unordered_set<std::string> names;
+        for (auto const& directive : directives) names.insert(directive.name);
+        std::unordered_set<std::string> diagnosed;
+        for (auto const& name : names) {
+            bool hasGlobal = symbols.globals.count(name) != 0;
+            bool hasNonlocal = symbols.nonlocals.count(name) != 0;
+            auto firstDirective = std::find_if(directives.begin(), directives.end(),
+                [&](Directive const& d) { return d.name == name; });
+            if (firstDirective == directives.end()) continue;
+
+            auto report = [&](Directive const& directive, std::string message) {
+                targetDiags.error(directive.line, directive.col, std::move(message));
+                diagnosed.insert(name);
+            };
+            if (kind == ScopeKind::Module && hasNonlocal) {
+                auto at = std::find_if(directives.begin(), directives.end(),
+                    [&](Directive const& d) { return d.name == name && d.nonlocal; });
+                report(*at, "'nonlocal' declaration not allowed at module level");
+                continue;
+            }
+            if (hasGlobal && hasNonlocal) {
+                report(*firstDirective, std::format("name '{}' is nonlocal and global", name));
+                continue;
+            }
+            if (symbols.params.count(name)) {
+                report(*firstDirective, std::format("name '{}' is parameter and {}", name,
+                    hasGlobal ? "global" : "nonlocal"));
+                continue;
+            }
+            if (symbols.annotations.count(name)) {
+                report(*firstDirective, std::format("annotated name '{}' can't be {}", name,
+                    hasGlobal ? "global" : "nonlocal"));
+                continue;
+            }
+            if (hasNonlocal) {
+                bool foundBinding = false;
+                for (auto it = enclosingFunctions.rbegin(); it != enclosingFunctions.rend(); ++it) {
+                    Symbols const& parent = **it;
+                    if (parent.globals.count(name)) break; // an intervening `global` blocks closure lookup
+                    if (parent.nonlocals.count(name)) continue;
+                    if (parent.locals.count(name)) { foundBinding = true; break; }
+                }
+                if (!foundBinding) {
+                    auto at = std::find_if(directives.begin(), directives.end(),
+                        [&](Directive const& d) { return d.name == name && d.nonlocal; });
+                    report(*at, std::format("no binding for nonlocal '{}' found", name));
+                    continue;
+                }
+            }
+
+            for (auto const& directive : directives) {
+                if (directive.name != name) continue;
+                auto earlier = std::find_if(events.begin(), events.end(), [&](Event const& event) {
+                    return event.name == name && positionBefore(event.line, event.col, directive.line, directive.col);
+                });
+                if (earlier == events.end()) continue;
+                if (earlier->kind == EventKind::Assignment) {
+                    report(directive, std::format("name '{}' is assigned to before {} declaration", name,
+                        directive.nonlocal ? "nonlocal" : "global"));
+                } else {
+                    report(directive, std::format("name '{}' is used prior to {} declaration", name,
+                        directive.nonlocal ? "nonlocal" : "global"));
+                }
+                break;
+            }
+        }
+
+        std::vector<Symbols const*> childEnclosingFunctions = enclosingFunctions;
+        if (kind == ScopeKind::Function) childEnclosingFunctions.push_back(&symbols);
+        std::function<void(std::vector<Stmt> const&)> visitNestedScopes;
+        visitNestedScopes = [&](std::vector<Stmt> const& sameScopeBody) {
+            for (auto const& stmt : sameScopeBody) {
+                switch (stmt.kind) {
+                    case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                        visitNestedScopes(stmt.thenBody);
+                        visitNestedScopes(stmt.elseBody);
+                        break;
+                    case StmtKind::Try:
+                        visitNestedScopes(stmt.thenBody);
+                        for (auto const& clause : stmt.exceptClauses) visitNestedScopes(clause.body);
+                        visitNestedScopes(stmt.elseBody);
+                        visitNestedScopes(stmt.finallyBody);
+                        break;
+                    case StmtKind::With:
+                        visitNestedScopes(stmt.thenBody);
+                        break;
+                    case StmtKind::Match:
+                        for (auto const& clause : stmt.matchCases) visitNestedScopes(clause.body);
+                        break;
+                    case StmtKind::FunctionDef:
+                        analyzeScope(stmt.thenBody, ScopeKind::Function, childEnclosingFunctions, &stmt);
+                        break;
+                    case StmtKind::ClassDef:
+                        // Class namespaces are not closure scopes. The class
+                        // body can use `nonlocal` from an enclosing function,
+                        // while methods still close over that function, not
+                        // over names assigned in the class suite.
+                        analyzeScope(stmt.classBody, ScopeKind::Class, childEnclosingFunctions, nullptr);
+                        visitNestedScopes(stmt.thenBody);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        };
+        visitNestedScopes(body);
+    };
+
+    // PEP 572 comprehension restrictions apply to every comprehension kind,
+    // including generator expressions: a walrus may not rebind an iteration
+    // target of its own or any enclosing comprehension, and assignment
+    // expressions are forbidden anywhere inside a comprehension iterable
+    // expression. Lambda bodies are separate scopes for target-name checks;
+    // the iterable-expression restriction is syntactic and still applies to
+    // walruses nested inside a lambda in that expression.
+    std::unordered_set<std::string> reportedCompWalrusLocations;
+    auto reportCompWalrusOnce = [&](Expr const* walrus, std::string message) {
+        std::string location = std::to_string(walrus->line) + ":" + std::to_string(walrus->col);
+        if (reportedCompWalrusLocations.insert(std::move(location)).second)
+            targetDiags.error(walrus->line, walrus->col, std::move(message));
+    };
+    std::function<void(Expr const*, std::function<void(Expr const*)> const&)> walkWalruses;
+    walkWalruses = [&](Expr const* expr, std::function<void(Expr const*)> const& visit) {
+        if (!expr) return;
+        if (expr->kind == ExprKind::Walrus) visit(expr);
+        if (expr->kind == ExprKind::Lambda) {
+            for (auto const& param : expr->lambdaParams)
+                walkWalruses(param.defaultValue.get(), visit);
+            walkWalruses(expr->lambdaBody.get(), visit);
+            return;
+        }
+        forEachDirectExprChild(expr, [&](Expr const* child) { walkWalruses(child, visit); });
+    };
+    std::function<void(Expr const*, std::unordered_set<std::string> const&)> validateComprehensionExpr;
+    validateComprehensionExpr = [&](Expr const* expr, std::unordered_set<std::string> const& activeTargets) {
+        if (!expr) return;
+        if (expr->kind == ExprKind::Lambda) {
+            for (auto const& param : expr->lambdaParams)
+                validateComprehensionExpr(param.defaultValue.get(), activeTargets);
+            // The lambda body is a separate code block; it does not inherit
+            // comprehension-target rebinding restrictions from its creator.
+            std::unordered_set<std::string> noActiveTargets;
+            validateComprehensionExpr(expr->lambdaBody.get(), noActiveTargets);
+            return;
+        }
+        if (expr->kind == ExprKind::ListComp || expr->kind == ExprKind::SetComp ||
+            expr->kind == ExprKind::DictComp) {
+            std::unordered_set<std::string> comprehensionTargets = activeTargets;
+            collectCompTargetNames(expr, [&](std::string const& name) {
+                comprehensionTargets.insert(name);
+            });
+
+            // Iterable restrictions are checked before target-name conflicts
+            // so a walrus in an iterable receives CPython's more specific
+            // diagnostic if both rules would otherwise match it.
+            for (auto const& clause : expr->compClauses) {
+                walkWalruses(clause.iter.get(), [&](Expr const* walrus) {
+                    reportCompWalrusOnce(walrus,
+                        "assignment expression cannot be used in a comprehension iterable expression");
+                });
+            }
+            for (auto const& clause : expr->compClauses) {
+                validateComprehensionExpr(clause.iter.get(), comprehensionTargets);
+                for (auto const& target : clause.nestedTargets)
+                    walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                        validateComprehensionExpr(targetExpr, comprehensionTargets);
+                    });
+                for (auto const& condition : clause.conditions)
+                    validateComprehensionExpr(condition.get(), comprehensionTargets);
+            }
+            validateComprehensionExpr(expr->compElement.get(), comprehensionTargets);
+            validateComprehensionExpr(expr->compDictValue.get(), comprehensionTargets);
+            return;
+        }
+        if (expr->kind == ExprKind::Walrus && activeTargets.count(expr->strVal))
+            reportCompWalrusOnce(expr,
+                "assignment expression cannot rebind comprehension iteration variable '" +
+                expr->strVal + "'");
+        forEachDirectExprChild(expr, [&](Expr const* child) {
+            validateComprehensionExpr(child, activeTargets);
+        });
+    };
+    std::unordered_set<std::string> noActiveCompTargets;
+    std::function<void(std::vector<Stmt> const&)> validateComprehensionStmts;
+    validateComprehensionStmts = [&](std::vector<Stmt> const& body) {
+        for (auto const& stmt : body) {
+            forEachExprOfStmt(stmt, [&](Expr const* expr) {
+                validateComprehensionExpr(expr, noActiveCompTargets);
+            });
+            switch (stmt.kind) {
+                case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    validateComprehensionStmts(stmt.thenBody);
+                    validateComprehensionStmts(stmt.elseBody);
+                    break;
+                case StmtKind::Try:
+                    validateComprehensionStmts(stmt.thenBody);
+                    for (auto const& clause : stmt.exceptClauses)
+                        validateComprehensionStmts(clause.body);
+                    validateComprehensionStmts(stmt.elseBody);
+                    validateComprehensionStmts(stmt.finallyBody);
+                    break;
+                case StmtKind::With:
+                    validateComprehensionStmts(stmt.thenBody);
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases)
+                        validateComprehensionStmts(clause.body);
+                    break;
+                case StmtKind::FunctionDef:
+                    validateComprehensionStmts(stmt.thenBody);
+                    break;
+                case StmtKind::ClassDef:
+                    validateComprehensionStmts(stmt.classBody);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    validateComprehensionStmts(stmts);
+
+    analyzeScope(stmts, ScopeKind::Module, {}, nullptr);
+}
+
+void Codegen::validateReturnPlacement(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags) {
+    // Detect yield expressions in one code block without treating a nested
+    // def, class suite, or lambda body as part of the enclosing function.
+    // Lambda defaults execute in the current block, so inspect those even
+    // though the lambda's body belongs to its own implicit function scope.
+    std::function<bool(Expr const*)> exprContainsYield;
+    exprContainsYield = [&](Expr const* expr) {
+        if (!expr) return false;
+        bool found = false;
+        forEachSubExpr(expr, [&](Expr const* sub) {
+            if (sub->kind == ExprKind::Yield) found = true;
+            if (sub->kind == ExprKind::Lambda) {
+                for (auto const& param : sub->lambdaParams)
+                    if (exprContainsYield(param.defaultValue.get())) found = true;
+            }
+        });
+        return found;
+    };
+
+    std::function<bool(std::vector<Stmt> const&)> bodyContainsYield;
+    bodyContainsYield = [&](std::vector<Stmt> const& body) {
+        for (auto const& stmt : body) {
+            bool found = false;
+            auto inspect = [&](Expr const* expr) {
+                if (!found && exprContainsYield(expr)) found = true;
+            };
+            forEachExprOfStmt(stmt, inspect);
+            for (auto const& decorator : stmt.decorators) inspect(decorator.get());
+            for (auto const& item : stmt.withItems) inspect(item.contextExpr.get());
+            inspect(stmt.raiseFromValue.get());
+            inspect(stmt.matchSubject.get());
+            for (auto const& clause : stmt.matchCases) inspect(clause.guard.get());
+            if (found) return true;
+
+            // Recurse only through suites that execute in this same code
+            // block. Nested functions and class namespaces are distinct
+            // scopes; their bodies are inspected when separately validated.
+            switch (stmt.kind) {
+                case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    if (bodyContainsYield(stmt.thenBody) || bodyContainsYield(stmt.elseBody)) return true;
+                    break;
+                case StmtKind::Try:
+                    if (bodyContainsYield(stmt.thenBody)) return true;
+                    for (auto const& clause : stmt.exceptClauses)
+                        if (bodyContainsYield(clause.body)) return true;
+                    if (bodyContainsYield(stmt.elseBody) || bodyContainsYield(stmt.finallyBody)) return true;
+                    break;
+                case StmtKind::With:
+                    if (bodyContainsYield(stmt.thenBody)) return true;
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases)
+                        if (bodyContainsYield(clause.body)) return true;
+                    break;
+                case StmtKind::FunctionDef: case StmtKind::ClassDef:
+                    break;
+                default:
+                    break;
+            }
+        }
+        return false;
+    };
+
+    std::function<void(std::vector<Stmt> const&, bool, bool)> visit;
+    visit = [&](std::vector<Stmt> const& body, bool inFunction, bool inAsyncGenerator) {
+        for (auto const& stmt : body) {
+            if (stmt.kind == StmtKind::Return) {
+                if (!inFunction) {
+                    targetDiags.error(stmt.line, stmt.col, "'return' outside function");
+                } else if (inAsyncGenerator && stmt.value) {
+                    targetDiags.error(stmt.line, stmt.col, "'return' with value in async generator");
+                }
+            }
+            switch (stmt.kind) {
+                case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    visit(stmt.thenBody, inFunction, inAsyncGenerator);
+                    visit(stmt.elseBody, inFunction, inAsyncGenerator);
+                    break;
+                case StmtKind::Try:
+                    visit(stmt.thenBody, inFunction, inAsyncGenerator);
+                    for (auto const& clause : stmt.exceptClauses) visit(clause.body, inFunction, inAsyncGenerator);
+                    visit(stmt.elseBody, inFunction, inAsyncGenerator);
+                    visit(stmt.finallyBody, inFunction, inAsyncGenerator);
+                    break;
+                case StmtKind::With:
+                    visit(stmt.thenBody, inFunction, inAsyncGenerator);
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases) visit(clause.body, inFunction, inAsyncGenerator);
+                    break;
+                case StmtKind::FunctionDef: {
+                    bool const asyncGenerator = stmt.isAsync && bodyContainsYield(stmt.thenBody);
+                    visit(stmt.thenBody, true, asyncGenerator);
+                    break;
+                }
+                case StmtKind::ClassDef:
+                    visit(stmt.classBody, false, false);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    visit(stmts, false, false);
+}
+
+void Codegen::validateAsyncPlacement(std::vector<Stmt> const& stmts, DiagnosticEngine& targetDiags) {
+    std::function<void(Expr const*, bool, bool)> inspectExpr;
+    inspectExpr = [&](Expr const* expr, bool inFunction, bool inAsyncFunction) {
+        if (!expr) return;
+        if (expr->kind == ExprKind::Yield) {
+            if (!inFunction) targetDiags.error(expr->line, expr->col, "'yield' outside function");
+            else if (inAsyncFunction && expr->op == "from")
+                targetDiags.error(expr->line, expr->col, "'yield from' inside async function");
+        }
+        if (isAwaitCallExpr(expr)) {
+            if (!inFunction) targetDiags.error(expr->line, expr->col, "'await' outside function");
+            else if (!inAsyncFunction) targetDiags.error(expr->line, expr->col, "'await' outside async function");
+        }
+
+        // Lambda defaults execute where the lambda expression is created,
+        // but its body is a separate synchronous function scope. This
+        // distinction matters for `async def f(): lambda x=await g(): x`
+        // (valid) versus `lambda: await g()` (invalid).
+        if (expr->kind == ExprKind::Lambda) {
+            for (auto const& param : expr->lambdaParams)
+                inspectExpr(param.defaultValue.get(), inFunction, inAsyncFunction);
+            inspectExpr(expr->lambdaBody.get(), true, false);
+            return;
+        }
+
+        inspectExpr(expr->lhs.get(), inFunction, inAsyncFunction);
+        inspectExpr(expr->rhs.get(), inFunction, inAsyncFunction);
+        for (auto const& item : expr->elements) inspectExpr(item.get(), inFunction, inAsyncFunction);
+        for (auto const& key : expr->keys) inspectExpr(key.get(), inFunction, inAsyncFunction);
+        for (auto const& arg : expr->args) inspectExpr(arg.value.get(), inFunction, inAsyncFunction);
+        for (auto const& operand : expr->compareOperands) inspectExpr(operand.get(), inFunction, inAsyncFunction);
+        inspectExpr(expr->sliceStart.get(), inFunction, inAsyncFunction);
+        inspectExpr(expr->sliceStop.get(), inFunction, inAsyncFunction);
+        inspectExpr(expr->sliceStep.get(), inFunction, inAsyncFunction);
+        for (auto const& part : expr->fstringParts) {
+            if (part.isExpr) inspectExpr(part.expr.get(), inFunction, inAsyncFunction);
+            inspectExpr(part.formatExpr.get(), inFunction, inAsyncFunction);
+        }
+        inspectExpr(expr->ternCond.get(), inFunction, inAsyncFunction);
+        for (auto const& clause : expr->compClauses) {
+            if (clause.isAsync && !inAsyncFunction) {
+                targetDiags.error(expr->line, expr->col, "'async for' outside async function");
+            }
+            inspectExpr(clause.iter.get(), inFunction, inAsyncFunction);
+            for (auto const& target : clause.nestedTargets) {
+                walkAssignTargetExprs(target, [&](Expr const* targetExpr) {
+                    inspectExpr(targetExpr, inFunction, inAsyncFunction);
+                });
+            }
+            for (auto const& condition : clause.conditions)
+                inspectExpr(condition.get(), inFunction, inAsyncFunction);
+        }
+        inspectExpr(expr->compElement.get(), inFunction, inAsyncFunction);
+        inspectExpr(expr->compDictValue.get(), inFunction, inAsyncFunction);
+    };
+
+    std::function<void(std::vector<Stmt> const&, bool, bool)> visit;
+    visit = [&](std::vector<Stmt> const& body, bool inFunction, bool inAsyncFunction) {
+        for (auto const& stmt : body) {
+            forEachExprOfStmt(stmt, [&](Expr const* expr) {
+                inspectExpr(expr, inFunction, inAsyncFunction);
+            });
+            for (auto const& decorator : stmt.decorators)
+                inspectExpr(decorator.get(), inFunction, inAsyncFunction);
+            for (auto const& item : stmt.withItems)
+                inspectExpr(item.contextExpr.get(), inFunction, inAsyncFunction);
+            inspectExpr(stmt.raiseFromValue.get(), inFunction, inAsyncFunction);
+            inspectExpr(stmt.matchSubject.get(), inFunction, inAsyncFunction);
+            for (auto const& clause : stmt.matchCases)
+                inspectExpr(clause.guard.get(), inFunction, inAsyncFunction);
+
+            if (stmt.kind == StmtKind::For && stmt.isAsyncFor && !inAsyncFunction)
+                targetDiags.error(stmt.line, stmt.col, "'async for' outside async function");
+            if (stmt.kind == StmtKind::With && stmt.isAsyncWith && !inAsyncFunction)
+                targetDiags.error(stmt.line, stmt.col, "'async with' outside async function");
+
+            switch (stmt.kind) {
+                case StmtKind::If: case StmtKind::For: case StmtKind::While:
+                    visit(stmt.thenBody, inFunction, inAsyncFunction);
+                    visit(stmt.elseBody, inFunction, inAsyncFunction);
+                    break;
+                case StmtKind::Try:
+                    visit(stmt.thenBody, inFunction, inAsyncFunction);
+                    for (auto const& clause : stmt.exceptClauses)
+                        visit(clause.body, inFunction, inAsyncFunction);
+                    visit(stmt.elseBody, inFunction, inAsyncFunction);
+                    visit(stmt.finallyBody, inFunction, inAsyncFunction);
+                    break;
+                case StmtKind::With:
+                    visit(stmt.thenBody, inFunction, inAsyncFunction);
+                    break;
+                case StmtKind::Match:
+                    for (auto const& clause : stmt.matchCases)
+                        visit(clause.body, inFunction, inAsyncFunction);
+                    break;
+                case StmtKind::FunctionDef:
+                    visit(stmt.thenBody, true, stmt.isAsync);
+                    break;
+                case StmtKind::ClassDef:
+                    visit(stmt.classBody, false, false);
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+    visit(stmts, false, false);
+}
+
+void Codegen::validateLoopControl(std::vector<Stmt> const& stmts, int loopDepth) {
+    for (auto const& stmt : stmts) {
+        switch (stmt.kind) {
+            case StmtKind::Break:
+                if (loopDepth == 0) diags_.error(stmt.line, stmt.col, "'break' outside loop");
+                break;
+            case StmtKind::Continue:
+                if (loopDepth == 0) diags_.error(stmt.line, stmt.col, "'continue' not properly in loop");
+                break;
+            case StmtKind::If:
+                validateLoopControl(stmt.thenBody, loopDepth);
+                validateLoopControl(stmt.elseBody, loopDepth);
+                break;
+            case StmtKind::For: case StmtKind::While:
+                // Python's loop `else` suite is not itself inside the loop:
+                // a break/continue there may target only an enclosing loop.
+                validateLoopControl(stmt.thenBody, loopDepth + 1);
+                validateLoopControl(stmt.elseBody, loopDepth);
+                break;
+            case StmtKind::FunctionDef:
+                // A nested function cannot break/continue its defining
+                // function's loop; it starts a fresh control-flow context.
+                validateLoopControl(stmt.thenBody, 0);
+                break;
+            case StmtKind::ClassDef:
+                // A class suite is also a distinct control-flow context.
+                validateLoopControl(stmt.classBody, 0);
+                break;
+            case StmtKind::Try:
+                validateLoopControl(stmt.thenBody, loopDepth);
+                for (auto const& clause : stmt.exceptClauses) validateLoopControl(clause.body, loopDepth);
+                validateLoopControl(stmt.elseBody, loopDepth);
+                validateLoopControl(stmt.finallyBody, loopDepth);
+                break;
+            case StmtKind::With:
+                validateLoopControl(stmt.thenBody, loopDepth);
+                break;
+            case StmtKind::Match:
+                for (auto const& clause : stmt.matchCases) validateLoopControl(clause.body, loopDepth);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 GeneratedProgram Codegen::run(Program& prog, std::string const& sourcePath, std::vector<std::string> const& extraSearchPaths) {
+    // Preserve the source-level symbol-table rules before imports, classes,
+    // with-statements, and match-statements are rewritten into synthetic
+    // assignments. Those lowerings intentionally erase distinctions (for
+    // example import bindings) that CPython's global/nonlocal checks use.
+    validateScopeDeclarations(prog.stmts, diags_);
+    if (diags_.hasErrors()) return {"", false};
+    validateReturnPlacement(prog.stmts, diags_);
+    if (diags_.hasErrors()) return {"", false};
+    validateAsyncPlacement(prog.stmts, diags_);
+    if (diags_.hasErrors()) return {"", false};
     lowerImports(prog, sourcePath, extraSearchPaths); // must run before lowerClasses - see its doc comment
+    if (diags_.hasErrors()) return {"", false};
+    validateLoopControl(prog.stmts, 0);
+    if (diags_.hasErrors()) return {"", false};
+    lowerCtypes(prog); // captures explicit ABI declarations before scope/type analysis
     if (diags_.hasErrors()) return {"", false};
     expandFunctionalEnums(prog.stmts); // must run before lowerClasses - see its doc comment
     if (diags_.hasErrors()) return {"", false};
@@ -13356,7 +17196,8 @@ GeneratedProgram Codegen::run(Program& prog, std::string const& sourcePath, std:
     lowerWithAndMatch(prog); // must run after lowerClasses (needs classNames_), before hoisting/scope analysis
     if (diags_.hasErrors()) return {"", false};
     hoistLambdasInStmts(prog.stmts); // must run before any scope/type analysis - see its doc comment
-    hoistAwaitsInStmts(prog.stmts, diags_); // must run after lambda hoisting, before any scope/type analysis - see its doc comment
+    hoistYieldsInStmts(prog.stmts, diags_); // keep co_yield out of generated non-coroutine IIFEs and preserve suspension order
+    hoistAwaitsInStmts(prog.stmts, diags_); // must run after lambda/yield lowering, before any scope/type analysis - see its own doc comment
     if (diags_.hasErrors()) return {"", false};
     root_ = newScope(nullptr, nullptr, "<module>");
     collectLocals(root_, prog.stmts);
@@ -13369,17 +17210,14 @@ GeneratedProgram Codegen::run(Program& prog, std::string const& sourcePath, std:
         for (auto const& s : body) {
             if (s.kind == StmtKind::FunctionDef) inferAll(sc->nestedFuncScope.at(s.name), s.thenBody);
             else if (s.kind == StmtKind::If) { /* handled by gather() already covering nested blocks */ }
-            // A comprehension-hoisted lambda-def (see collectLocalsOne's
-            // matching sweep comment) lives in a CompClause/Expr slot, not
-            // an ordinary sibling of `s` - without this, its own scope's
-            // `kinds` map would never get the usual "default every
-            // unresolved local to Dynamic" fill-in that inferTypesFixedPoint
-            // performs, leaving it at SKind::Unknown instead (a "not
-            // resolved yet" placeholder meant for in-flight recursive
-            // inference, never a scope's final steady state) - `sc` is the
-            // right (enclosing) scope to recurse with, same reasoning as
-            // collectLocalsOne/collectFreeRefs's own sweep.
-            forEachComprehensionHoisted(s, [&](std::vector<Stmt> const& hoisted) { inferAll(sc, hoisted); });
+            // Comprehension-hoisted lambda-defs are embedded in Expr/target
+            // slots, not ordinary sibling statements. Use the same
+            // scope-aware routing as local/free-variable collection so a
+            // lambda in a genexp body is inferred in that genexp's scope.
+            forEachScopedEmbeddedHoistedStmts(sc, s,
+                [&](ScopeNode* hoistScope, std::vector<Stmt> const& hoisted) {
+                    inferAll(hoistScope, hoisted);
+                });
         }
     };
     inferAll(root_, prog.stmts);
@@ -13457,15 +17295,54 @@ GeneratedProgram Codegen::run(Program& prog, std::string const& sourcePath, std:
                 // same always-pre-allocated-cell invariant every other
                 // `pyrt::Closure` in this file relies on.
                 globalsOut << "pyrt::Closure " << vid(nm) << " = pyrt::Closure::make();\n";
+                globalsOut << "[[maybe_unused]] bool " << globalBoundId(nm) << " = false;\n";
+            } else if (isPlainTopLevelFunction(root_, nm)) {
+                // Direct defs have no module value slot, but their Python
+                // name is still bound only when main reaches that def.
+                globalsOut << "[[maybe_unused]] bool " << globalBoundId(nm) << " = false;\n";
             }
             continue;
         }
         declareIfNeeded(root_, nm, globalsOut, 0, declared);
     }
+    for (auto const& [name, target] : root_->nestedFuncScope) {
+        (void)name;
+        if (!target->topLevelStmt) continue;
+        for (auto const& slot : target->topLevelDefaultStorage) {
+            if (!slot.empty())
+                globalsOut << "pyrt::Val " << slot << " = pyrt::Val::none();\n";
+        }
+        if (!target->topLevelDefaultsReadyStorage.empty())
+            globalsOut << "bool " << target->topLevelDefaultsReadyStorage << " = false;\n";
+    }
 
     std::ostringstream mainBody;
     for (auto const& s : prog.stmts) {
-        if (s.kind == StmtKind::FunctionDef && !s.isLambdaSynthetic && root_->nestedFuncScope.at(s.name)->topLevelStmt) continue; // already emitted above
+        if (s.kind == StmtKind::FunctionDef && !s.isLambdaSynthetic && root_->nestedFuncScope.at(s.name)->topLevelStmt) {
+            ScopeNode* fscope = root_->nestedFuncScope.at(s.name);
+            std::vector<std::pair<std::string, std::string>> pendingDefaults;
+            mainBody << ind(1) << "{\n";
+            for (std::size_t i = 0; i < s.params.size(); ++i) {
+                if (i >= fscope->topLevelDefaultStorage.size() ||
+                    fscope->topLevelDefaultStorage[i].empty()) continue;
+                Emitted value = emitExpr(root_, s.params[i].defaultValue.get());
+                std::string temp = nextTmp();
+                mainBody << ind(2) << "pyrt::Val " << temp << " = " << toVal(value) << ";\n";
+                pendingDefaults.push_back({fscope->topLevelDefaultStorage[i], temp});
+            }
+            // Commit only after every expression evaluated successfully:
+            // a failing default must not partially replace the old function's
+            // defaults, and the function becomes ready only after all values
+            // are stored, matching Python's def-statement binding order.
+            for (auto const& [slot, temp] : pendingDefaults)
+                mainBody << ind(2) << slot << " = " << temp << ";\n";
+            if (!pendingDefaults.empty())
+                mainBody << ind(2) << fscope->topLevelDefaultsReadyStorage << " = true;\n";
+            if (isPlainTopLevelFunction(root_, s.name))
+                mainBody << ind(2) << globalBoundId(s.name) << " = true;\n";
+            mainBody << ind(1) << "}\n";
+            continue;
+        }
         emitStmt(root_, s, mainBody, 1);
     }
 
@@ -13474,8 +17351,8 @@ GeneratedProgram Codegen::run(Program& prog, std::string const& sourcePath, std:
     std::ostringstream out;
     out << "// Generated by PyToCp-Piler: supported Python source translated to C++23.\n";
     out << "// Generated programs use PyToCp-Piler's own C++ runtime, not embedded CPython.\n";
-    out << "// Proven float/bool paths and eligible call sites can be specialized; Python\n";
-    out << "// integers remain boxed as pyrt::Val and retain arbitrary-precision behavior.\n";
+    out << "// General Python integers use Val/BigInt; guarded int64 specializations preserve\n";
+    out << "// a Val fallback on unsafe inputs/overflow. Proven float/bool paths specialize too.\n";
     out << "// See runtime/pyrt.hpp (included below) for runtime semantics.\n";
     out << "#include \"pyrt.hpp\"\n\n";
     out << "// Module-level globals (see run()'s comment above for why these must be\n";

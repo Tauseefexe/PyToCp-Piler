@@ -84,17 +84,14 @@ private:
     // single parenthesized context-manager expression (`with (a + b) as
     // x:`, or even just `with (a):`) - see `parseWithStmt`'s doc comment.
     bool looksLikeParenthesizedWithItems() const;
-    // PEP 695 (Python 3.12+) generic type-parameter syntax - `def
-    // f[T](x: T) -> T:`, `class Stack[T]:`, `type Alias[T] = list[T]`. This
-    // engine erases ALL type annotations/hints at parse time already (they
-    // are parsed, never enforced or even retained beyond a placeholder -
-    // see `parseTypeHintText`'s comment), so a type-parameter list carries
-    // exactly as much runtime meaning as any other annotation: none. If
-    // the current token is '[', consumes up to and including the matching
-    // ']' and discards its contents entirely (no validation of what's
-    // inside - same philosophy as skipping an ordinary annotation's
-    // tokens). A no-op if the current token isn't '['.
-    void skipGenericTypeParamList();
+    // PEP 695 generic parameter list for `def f[T]`, `class C[T]`, and
+    // `type Alias[T]`. Parses the pinned grammar's NAME/*NAME/**NAME,
+    // optional bound, and optional default forms, diagnoses duplicate names,
+    // forbidden bounds, empty lists, and non-trailing defaults, and retains
+    // the parameter kinds and expression source text in the AST. The runtime
+    // TypeVar/ParamSpec metadata/lazy evaluation remains an explicit semantic
+    // limitation; syntax is not skipped without validation.
+    std::vector<TypeParam> parseGenericTypeParamList();
     // Pure lookahead (consumes nothing), called only when the current
     // token is the soft keyword `type` (an ordinary Name): true for PEP
     // 695's `type Alias = ...` / `type Alias[T] = ...` statement form,
@@ -102,11 +99,12 @@ private:
     // `isinstance(x, type)`, a variable/parameter genuinely named `type`,
     // ...) - same soft-keyword-disambiguation approach as `looksLikeMatchStatement`.
     bool looksLikeTypeAliasStatement() const;
-    // `type Alias = EXPR` / `type Alias[T] = EXPR` (PEP 695, Python 3.12+):
-    // parsed and entirely discarded (emits a `StmtKind::Pass`) - this
-    // engine already erases every other type annotation/hint the same way
-    // (see `parseTypeHintText`'s comment), and a type alias is pure static-
-    // type-checker metadata with zero runtime behavior in real Python too.
+    // `type Alias = EXPR` / `type Alias[T] = EXPR` (PEP 695): validates and
+    // retains the alias RHS and generic parameters in a dedicated AST
+    // representation, then lowers the current supported runtime subset to
+    // the internal TypeAliasType value. Its lazy `__value__` and generic
+    // parameter metadata are not yet equivalent to CPython and remain
+    // explicitly incomplete in the coverage map.
     Stmt parseTypeAliasStmt();
     Pattern parseCasePatterns();  // top-level `case <this>:` - allows a bare comma list (implicit sequence pattern)
     Pattern parsePattern();       // as_pattern: or_pattern ['as' NAME]
@@ -130,12 +128,21 @@ private:
     Pattern parseClassPatternTail(std::string className, int line);
     std::string parseDottedModuleName(); // `a.b.c` -> "a.b.c" (dots validated/rejected later, at module-resolution time)
     std::vector<ExprPtr> parseDecorators();
-    std::string parseTypeHintText();
+    // Parses one Python expression in annotation/type-expression position and
+    // returns its canonical token text for the AST. Unlike the old token-skip
+    // path, malformed/missing annotations now produce parser diagnostics.
+    // `await` and `yield` are forbidden in annotations, type aliases, and
+    // PEP 695 type parameter bounds/defaults regardless of the enclosing
+    // scope; context names are passed through so diagnostics match CPython.
+    std::string parseTypeHintText(std::string const& context = "an annotation");
+    void rejectSuspensionInTypeTokens(std::size_t begin, std::size_t end,
+                                     std::string const& context);
 
     ExprPtr parseExpr();          // single expression (no bare tuple)
     ExprPtr parseExprOrTuple();   // allows bare `a, b` -> implicit TupleLit
-    // One element of a list/set/tuple display: `*expr`/`**expr` (wrapped in
-    // an ExprKind::Starred node) or a plain expression - see ExprKind::Starred.
+    // One element of a list/set/tuple display, call-like sequence, or
+    // subscript index sequence: `*expr`/`**expr` (wrapped in an
+    // ExprKind::Starred node) or a plain expression - see ExprKind::Starred.
     ExprPtr parseStarOrExpr();
     ExprPtr parseOr();
     ExprPtr parseAnd();
@@ -156,8 +163,8 @@ private:
     ExprPtr parseParenExpr();     // (..) -> group or tuple
     std::vector<CompClause> parseCompClauses(); // `for`/`async for ... in ... (if ...)*` (one or more, for comprehensions)
     ExprPtr parseFString(Token const& tok);
-    void appendFStringParts(Token const& tok, Expr* result); // shared body used by both parseFString and parseConcatenatedString
-    ExprPtr parseConcatenatedString(); // handles PEP-implicit adjacent-string-literal concatenation ("a" "b", f"a" "b", "a" f"b", b"a" b"b")
+    void appendFStringParts(Token const& tok, Expr* result); // shared formatted-string scanner for f-strings and t-strings
+    ExprPtr parseConcatenatedString(); // handles adjacent str/f/bytes literals and same-kind t-string concatenation
     std::vector<CallArg> parseCallArgs();
     std::optional<AssignTarget> exprToAssignTarget(Expr* e); // converts an already-parsed Expr into an AssignTarget, for a fully-parenthesized/bracketed assignment target like `(a, b, c) = ...` or `[a, b] = ...` - see its own doc comment
     // Shared by every `Assign`-statement parse path that can end in a

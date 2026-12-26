@@ -28,3 +28,9 @@ benchmark/*.generated.cpp
 # Local Jekyll build output for the GitHub Pages site
 docs/_site/
 docs/.jekyll-cache/
+
+# Local distribution archives are separate GitHub Release assets, not source files.
+PyToCp-Piler*.zip
+
+# Native executable emitted beside its Python fixture during local test runs.
+examples/global_nonlocal

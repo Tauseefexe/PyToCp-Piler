@@ -1,0 +1,2 @@
+# Windows command scripts intentionally use CRLF; treat the final CR as EOL.
+*.bat whitespace=cr-at-eol

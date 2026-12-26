@@ -1,5 +1,12 @@
 title: PyToCp-Piler
-description: A Python-to-C++23 compiler for native applications, with a broad documented language profile.
+description: An ahead-of-time Python-to-C++23 compiler with inspectable output, a native runtime, and a documented feature profile.
+url: https://tauseefexe.github.io
+baseurl: /PyToCp-Piler
+repository: Tauseefexe/PyToCp-Piler
 plugins:
   - jekyll-github-metadata
+  - jekyll-seo-tag
+  - jekyll-sitemap
+exclude:
+  - launch
 markdown: kramdown

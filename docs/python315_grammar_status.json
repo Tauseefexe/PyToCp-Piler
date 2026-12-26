@@ -1,0 +1,727 @@
+{
+  "schema_version": 1,
+  "source": {
+    "cpython_version": "3.15.2",
+    "grammar_sha256": "36722c947a268326f585c12c1be2b7be62cb8034ad0ccebc85807b41795a30e6",
+    "tokens_sha256": "df3d2cdd8228a17594316b6feda01e3ea5c3fc2c679778cd7864398540bb3423",
+    "asdl_sha256": "9c267c7fdbd0523bf99b8817e8eeccaeaaa2cf4a1828511820ff0aada0a775cc"
+  },
+  "rules": {
+    "tstring": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py; examples/python315_tstrings_docstring.py; make test-python315-grammar (CPython 3.15.2)",
+      "notes": "Differentially tested ordinary/raw/uppercase/triple-quoted literals, literal escapes, fields, tuple/walrus/lambda/generator/starred/nested f/t expressions, comments, debug text, conversions, dynamic/multiline format specs, adjacent and runtime Template concatenation, evaluation order, and first-statement behavior. Deliberately partial: named Unicode escapes in formatted literals are rejected; the complete PEP 750 error surface and full string.templatelib API (including constructor/iteration/immutability behavior) are not implemented or verified."
+    },
+    "tstring_replacement_field": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings_extended.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2)",
+      "notes": "Differential shapes include name/subscript expressions with PEP 701 same-quote nesting, tuple/starred, walrus, lambda, generator, nested f/t-string, comment, conversion metadata, debug fields, and exact source-expression metadata. Invalid-field cases are targeted, not exhaustive."
+    },
+    "tstring_middle": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py; tests/run_tests.sh python315_tstrings python315_tstrings_extended (CPython 3.15.2)",
+      "notes": "Literal and interpolation segments are combined into alternating Template.strings/interpolations, including empty boundary segments, for the tested cases; complete token/error edge coverage remains open."
+    },
+    "tstring_format_spec_replacement_field": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py (nested width, comments/newlines in nested field; CPython 3.15.2)",
+      "notes": "Nested replacement fields inside template format specs are recursively parsed/evaluated for the tested static/dynamic/commented shapes; deeper nesting and malformed boundaries are not exhaustive."
+    },
+    "tstring_format_spec": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py (literal, dynamic, multiline and commented format specs; CPython 3.15.2)",
+      "notes": "Format-spec literal segments and nested interpolation are evaluated to the captured format_spec string for tested cases. The full grammar and error surface remains open."
+    },
+    "tstring_full_format_spec": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py (static/dynamic/newline format specs; CPython 3.15.2)",
+      "notes": "Colon-prefixed format specs are parsed and evaluated for tested forms; not every nested or malformed alternative has differential coverage."
+    },
+    "invalid_tstring_replacement_field": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "not_applicable",
+        "semantics": "not_applicable",
+        "codegen": "not_applicable",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "tests/run_python315_syntax_tests.sh (CPython 3.15.2): empty fields before `}`, `=`, `!`, `:`, unmatched braces, semicolon/trailing syntax, missing format close, and unparenthesized lambda",
+      "notes": "Invalid-syntax diagnostic production; invalid source does not produce a valid AST or reach semantics/codegen. The probes cover representative alternatives, not every PEG diagnostic branch."
+    },
+    "invalid_tstring_conversion_character": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "not_applicable",
+        "semantics": "not_applicable",
+        "codegen": "not_applicable",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "tests/run_python315_syntax_tests.sh (CPython 3.15.2): missing conversion, invalid `!z`, and trailing conversion text",
+      "notes": "Invalid-syntax diagnostic production; AST/semantic/codegen stages do not apply. Only representative missing/invalid conversion forms are tested."
+    },
+    "invalid_string_tstring_concat": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "not_applicable",
+        "semantics": "not_applicable",
+        "codegen": "not_applicable",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "tests/run_python315_syntax_tests.sh (CPython 3.15.2): ordinary-string then t-string and t-string then ordinary-string adjacency",
+      "notes": "Invalid-syntax diagnostic production; both orderings are tested with ordinary strings, but f-string/bytes and more complex adjacent runs are not exhaustive."
+    },
+    "assignment": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py; examples/python315_type_syntax.py; examples/assignment_target_order.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (11 differentials); tests/run_tests.sh (114/114 fixtures, CPython 3.15.2)",
+      "notes": "Unicode XID/NFKC names are tested in simple assignment; annotated assignment expressions are parser-validated and source text is retained. The target-order fixture checks RHS-first simple/chained attribute, subscript, and slice stores; nested subscript and slice targets; parenthesized single-slice assignment; for/comprehension slice targets; receiver/index/bound order; target-local lambda defaults and async awaits; representative augmented subscript/attribute/name order; and deletion order. An invalid call target is rejected against CPython 3.15.2. This remains partial: runtime annotation evaluation/storage, the complete assignment grammar, and exhaustive valid/invalid chained, unpacking, augmented, and target forms are not covered."
+    },
+    "param": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py; examples/python315_type_syntax.py (Unicode parameters and parameter/return annotation syntax; CPython 3.15.2)",
+      "notes": "Unicode identifier spelling/normalization and representative annotation expressions are tested; canonical annotation text is retained in the AST but not evaluated or exposed as runtime __annotations__. Parameter kinds, defaults, and ordering remain only partially assessed."
+    },
+    "lambda_param": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py (Unicode lambda parameter; CPython 3.15.2)",
+      "notes": "Only a simple Unicode lambda parameter is covered; all lambda parameter grammar alternatives are not thereby verified."
+    },
+    "primary": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py (Unicode attribute access); examples/python315_starred_subscripts.py; examples/assignment_target_order.py; make test-python315-grammar; tests/run_tests.sh (CPython 3.15.2)",
+      "notes": "Unicode attribute identifiers, starred subscript indices, and side-effect-checked RHS-first attribute/subscript/slice stores are exercised, including nested and loop/comprehension assignment targets with call receivers, lambda defaults, and awaited bounds. The primary production still contains many other unassessed access/call/subscription forms."
+    },
+    "slices": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; examples/assignment_target_order.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar; tests/run_tests.sh (CPython 3.15.2)",
+      "notes": "Single-colon slices, comma-separated expression/slice items, and starred index lists are parsed and code-generated, including `obj[1:3, *indices]`. Side-effecting differentials cover RHS-first simple/chained stores, nested slice assignment targets, parenthesized single-slice targets, for/comprehension targets, present-bound order, target-local lambda/await evaluation, representative augmented slice behavior, and deletion. The production remains partial: the full assignment/deletion matrix, identity details, exhaustive diagnostics, and broader runtime slice behavior are not covered."
+    },
+    "slice": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; examples/assignment_target_order.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar; tests/run_tests.sh (CPython 3.15.2)",
+      "notes": "Colon slices with omitted bounds/steps and slices embedded in an extended tuple index are represented; custom __getitem__ receives a Slice value, and custom/built-in slice assignment and deletion paths are sampled. RHS-first target stores and start/stop/step sequencing are also tested for nested assignment, loop, and comprehension targets, with lambda-default and async-await cases. The complete built-in target matrix and full slice-object API remain incomplete."
+    },
+    "starred_expression": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "A star expression in a subscript index is represented inside a TupleLit and expanded left-to-right. This is one context/alternative, not complete verification of every starred-expression use or diagnostic."
+    },
+    "capture_pattern": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py (Unicode capture name in `match`; CPython 3.15.2)",
+      "notes": "A simple capture name is tested. OR-pattern binding sets, duplicate captures, and other pattern forms remain unassessed."
+    },
+    "pattern_capture_target": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_unicode_identifiers.py (Unicode capture name in `match`; CPython 3.15.2)",
+      "notes": "Unicode capture-target normalization is tested in one successful case; contextual binding restrictions are not exhaustive."
+    },
+    "annotation": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2: nested generic/union annotations and invalid/missing annotation expressions)",
+      "notes": "Annotations are parsed as Python expressions and their canonical token text is retained on parameter/assignment AST nodes. Runtime evaluation, lazy __annotations__ metadata, and generated annotation behavior are not implemented."
+    },
+    "type_alias": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_tests.sh python315_type_syntax (CPython 3.15.2)",
+      "notes": "A TypeAliasType-like value with the alias name is generated and tested; RHS source and parameters are retained in the AST, but lazy __value__ evaluation, full __type_params__, and other TypeAliasType attributes/identity behavior are incomplete."
+    },
+    "type_params": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2: generic functions/classes/aliases, bounds/defaults, duplicate/ordering/bound errors)",
+      "notes": "TypeVar/TypeVarTuple/ParamSpec kind, name, bound-source, and default-source are retained in AST records. Runtime type-parameter objects, scoping, __type_params__, lazy bound/default evaluation, and specialization are not generated."
+    },
+    "type_param_seq": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2)",
+      "notes": "Representative comma-separated generic parameter sequences are parsed and retained; alternative-order/runtime constraints are not exhaustive."
+    },
+    "type_param": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2)",
+      "notes": "TypeVar, TypeVarTuple, and ParamSpec declaration forms are retained, but runtime objects and full compiler semantic validation are incomplete."
+    },
+    "type_param_bound": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "tests/run_python315_syntax_tests.sh (CPython 3.15.2: TypeVar bound expression and forbidden TypeVarTuple bound)",
+      "notes": "TypeVar bound expressions are parsed and retained as source text; lazy evaluation and all semantic edge cases are not implemented."
+    },
+    "type_param_default": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2)",
+      "notes": "Representative TypeVar defaults and non-default-after-default rejection are tested; runtime default semantics are not generated."
+    },
+    "type_param_starred_default": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "unsupported",
+        "codegen": "unsupported",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_type_syntax.py; tests/run_tests.sh python315_type_syntax (CPython 3.15.2)",
+      "notes": "A starred TypeVarTuple default expression is differential-tested. Other grammar alternatives and runtime default semantics are not verified/generated."
+    },
+    "strings": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py (adjacent t-string literal run; CPython 3.15.2)",
+      "notes": "The tstring+ alternative is implemented and tested for adjacent literals. The broader `strings` production also includes ordinary/f-string concatenation and invalid mixing, so the production remains partial."
+    },
+    "pass_stmt": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/loops.py; examples/modern_syntax.py; tests/run_tests.sh loops modern_syntax (CPython 3.15.2)",
+      "notes": "The pinned CPython grammar has one valid `pass` alternative. The lexer emits KwPass, the parser builds StmtKind::Pass, semantic handling is a no-op, and code generation emits no runtime statement. Exact-output CPython 3.15.2 differentials exercise pass inside loops and other suites. This verifies this one production/alternative, not the surrounding statement/suite grammar."
+    },
+    "break_stmt": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; runtime/pyrt.hpp; examples/loops.py; examples/loop_control_finally.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2; 12 exact-output fixture differentials)",
+      "notes": "The pinned grammar has one valid alternative: the bare `break` statement. The lexer/parser build StmtKind::Break with a source location; codegen rejects it outside a loop, across function/class boundaries, and in a loop-else suite that has no enclosing loop. Exact-output CPython 3.15.2 tests cover ordinary/nested-loop behavior, match suites, inner-loop else targeting an outer loop, and try/finally transfers including finally overriding a pending break/continue/return/exception. Invalid top-level, loop-else, finally-outside-loop, and nested function placements are rejected. Evidence covers this statement alternative and these tested control-flow cases; it does not imply full compatibility for surrounding loop/try syntax or runtime."
+    },
+    "continue_stmt": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; runtime/pyrt.hpp; examples/loops.py; examples/loop_control_finally.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2; 12 exact-output fixture differentials)",
+      "notes": "The pinned grammar has one valid alternative: the bare `continue` statement. The lexer/parser build StmtKind::Continue with a source location; codegen rejects it outside a loop, across function/class boundaries, and in a loop-else suite that has no enclosing loop. Exact-output CPython 3.15.2 tests cover while/for loops, match/try/finally suites, inner-loop else targeting an outer loop, and finally overriding a pending transfer. Invalid top-level, loop-else, finally-outside-loop, and nested function placements are rejected. Evidence covers this statement alternative and these tested control-flow cases; it does not imply full compatibility for surrounding loop/try syntax or runtime."
+    },
+    "global_stmt": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    },
+    "nonlocal_stmt": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    }
+  },
+  "alternatives": {
+    "primary/a4": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; examples/assignment_target_order.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2)",
+      "notes": "Starred subscript index forms `obj[*indices]`, `obj[*indices,]`, and `obj[0, *indices]` are parsed, represented as an implicit tuple index, code-generated, and differentially tested. Nested slice assignment targets additionally exercise receiver/index/bound sequencing; other subscript forms and mixed slice tuples remain incomplete."
+    },
+    "slices/a2": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_python315_syntax_tests.sh and tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "The gathered slice/starred sequence supports ordinary indices, colon-slice items, and starred indices, including lone starred indices and trailing commas. Representative custom __getitem__/__setitem__/__delitem__ paths are differentially tested; built-in target cases and full slice semantics remain partial."
+    },
+    "slices/a2/item1/gather-item/group/a1": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "A colon-slice item inside a tuple index is represented as ExprKind::Slice and is differentially tested through user-defined __getitem__/__setitem__/__delitem__; full target semantics and complete slice runtime behavior are not verified."
+    },
+    "slice/a1": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "Representative omitted-bound, explicit-bound, and step slice reads plus custom-object slice assignment/deletion are tested; built-in target edge cases and diagnostics remain open."
+    },
+    "slice/a2": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "Plain named-expression/index items are tested in a mixed tuple index; all grammar contexts and semantic checks are not thereby complete."
+    },
+    "slices/a2/item1/gather-item/group/a2": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_python315_syntax_tests.sh and tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "The `starred_expression` member of `slices` is handled in the tested subscript-index shapes; other contexts and diagnostic alternatives are not thereby complete."
+    },
+    "starred_expression/a2": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_starred_subscripts.py; tests/run_tests.sh python315_starred_subscripts (CPython 3.15.2)",
+      "notes": "The valid `* expression` alternative is covered for subscript index expansion, including left-to-right expansion. Other starred-expression contexts and invalid alternatives remain only partially assessed."
+    },
+    "strings/a3": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "examples/python315_tstrings.py; examples/python315_tstrings_extended.py (adjacent t-string tokens; CPython 3.15.2)",
+      "notes": "Implements tstring+ concatenation. Tested forms include empty/literal-only segments and multiple interpolations; complete concatenation edge coverage remains open."
+    },
+    "pass_stmt/a1": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/loops.py; examples/modern_syntax.py; tests/run_tests.sh loops modern_syntax (CPython 3.15.2)",
+      "notes": "The pinned CPython grammar has one valid `pass` alternative. The lexer emits KwPass, the parser builds StmtKind::Pass, semantic handling is a no-op, and code generation emits no runtime statement. Exact-output CPython 3.15.2 differentials exercise pass inside loops and other suites. This verifies this one production/alternative, not the surrounding statement/suite grammar."
+    },
+    "break_stmt/a1": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; runtime/pyrt.hpp; examples/loops.py; examples/loop_control_finally.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2; 12 exact-output fixture differentials)",
+      "notes": "The pinned grammar has one valid alternative: the bare `break` statement. The lexer/parser build StmtKind::Break with a source location; codegen rejects it outside a loop, across function/class boundaries, and in a loop-else suite that has no enclosing loop. Exact-output CPython 3.15.2 tests cover ordinary/nested-loop behavior, match suites, inner-loop else targeting an outer loop, and try/finally transfers including finally overriding a pending break/continue/return/exception. Invalid top-level, loop-else, finally-outside-loop, and nested function placements are rejected. Evidence covers this statement alternative and these tested control-flow cases; it does not imply full compatibility for surrounding loop/try syntax or runtime."
+    },
+    "continue_stmt/a1": {
+      "stages": {
+        "lexer": "verified",
+        "parser": "verified",
+        "ast": "verified",
+        "semantics": "verified",
+        "codegen": "verified",
+        "tests": "verified",
+        "cpython_verification": "verified"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; runtime/pyrt.hpp; examples/loops.py; examples/loop_control_finally.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (CPython 3.15.2; 12 exact-output fixture differentials)",
+      "notes": "The pinned grammar has one valid alternative: the bare `continue` statement. The lexer/parser build StmtKind::Continue with a source location; codegen rejects it outside a loop, across function/class boundaries, and in a loop-else suite that has no enclosing loop. Exact-output CPython 3.15.2 tests cover while/for loops, match/try/finally suites, inner-loop else targeting an outer loop, and finally overriding a pending transfer. Invalid top-level, loop-else, finally-outside-loop, and nested function placements are rejected. Evidence covers this statement alternative and these tested control-flow cases; it does not imply full compatibility for surrounding loop/try syntax or runtime."
+    },
+    "simple_stmt/a13": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    },
+    "simple_stmt/a14": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    },
+    "global_stmt/a1": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    },
+    "nonlocal_stmt/a1": {
+      "stages": {
+        "lexer": "partial",
+        "parser": "partial",
+        "ast": "partial",
+        "semantics": "partial",
+        "codegen": "partial",
+        "tests": "partial",
+        "cpython_verification": "partial"
+      },
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "Implemented for module/function global declarations, nested-suite declaration collection, parameter/annotation/conflict/order validation, multi-level nonlocal binding resolution, shared boxed closure binding flags, and direct class-suite global stores. Pinned CPython 3.15.2 syntax probes and the global_nonlocal exact-output runtime differential pass. Status remains partial: nested class definitions and general control-flow statements in class suites are unsupported; class-suite nonlocal stores and the full declaration/event matrix are not yet verified."
+    }
+  },
+  "features": {
+    "complete_python_3_15_2_syntax_coverage": {
+      "status": "NOT_IMPLEMENTED",
+      "scope": "End-to-end support for every production and PEG alternative in the pinned CPython 3.15.2 grammar.",
+      "grammar_rules": [],
+      "notes": "The full grammar inventory exists, but most rows remain not_assessed. Do not treat the existing compiler's broad syntax subset or the targeted fixtures as complete coverage."
+    },
+    "unicode_identifiers": {
+      "status": "TESTED",
+      "scope": "Unicode 17 XID_Start/XID_Continue tokenization, whole-identifier NFKC normalization, raw-spelling hard-keyword recognition, and UTF-8 code-point columns for tested contexts.",
+      "grammar_rules": [
+        "assignment",
+        "param",
+        "lambda_param",
+        "primary",
+        "capture_pattern",
+        "pattern_capture_target"
+      ],
+      "evidence": "tools/generate_unicode_identifier_data.py; tests/test_unicode_identifier_data.cpp; examples/python315_unicode_identifiers.py; tests/run_python315_syntax_tests.sh (CPython 3.15.2)",
+      "notes": "Not VERIFIED as complete: UTF-8 is the supported source encoding path; PEP 263 alternate encodings/BOM handling, every identifier-bearing grammar context, full invalid-UTF-8 diagnostics, and all Unicode normalization edge interactions still need broader coverage."
+    },
+    "python_source_encodings": {
+      "status": "TESTED",
+      "scope": "PEP 263 cookie handling in the first or permitted second physical line; UTF-8 with/without BOM, ASCII, ISO-8859-1/Latin-1, and Windows-1252 decoding before newline normalization.",
+      "grammar_rules": [],
+      "evidence": "include/pytocppiler/source_encoding.hpp; tests/test_source_encoding.cpp; examples/python315_source_encoding_utf8_bom.py; examples/python315_source_encoding_latin1.py; examples/python315_source_encoding_cp1252.py; tests/run_python315_syntax_tests.sh and tests/run_tests.sh (CPython 3.15.2)",
+      "notes": "The Python codec registry is much larger than this explicit decoder profile. Other valid encodings, including UTF-16/32 and many legacy codecs, are rejected as unsupported; source encoding is a lexical pre-pass, so no PEG production mapping is asserted."
+    },
+    "starred_subscript_indices": {
+      "status": "TESTED",
+      "scope": "PEP 646 starred subscript indices: `obj[*indices]`, optional trailing commas, ordinary/starred index mixtures, slice items in extended tuple indices, and tested evaluation order.",
+      "grammar_rules": [
+        "primary",
+        "slices",
+        "starred_expression"
+      ],
+      "evidence": "make test-python315-grammar and examples/assignment_target_order.py (CPython 3.15.2): syntax acceptance/rejection plus exact-output generated-program differentials for starred indices and side-effecting target evaluation.",
+      "notes": "The tested index tuple expands iterables in source order and passes the resulting tuple, including Slice values, to custom __getitem__/__setitem__/__delitem__. Side-effecting tests cover RHS-first assignment, receiver/index/bound sequencing, chained stores, nested subscript/slice targets, parenthesized single-slice targets, for/comprehension targets, target-local lambda defaults and async awaits, augmented target loads, and deletion order. The complete target matrix, constant-slice identity behavior, all diagnostics, and the full subscript runtime surface remain incomplete."
+    },
+    "tstring_literals": {
+      "status": "TESTED",
+      "scope": "The focused PEP 750 literal/interpolation subset described by the t-string grammar stage rows.",
+      "grammar_rules": [
+        "tstring",
+        "tstring_replacement_field",
+        "tstring_middle",
+        "tstring_format_spec_replacement_field",
+        "tstring_format_spec",
+        "tstring_full_format_spec",
+        "strings"
+      ],
+      "evidence": "make test-python315-grammar (CPython 3.15.2): optimized native build, Unicode identifier C++ unit test, syntax/differential syntax probes, and exact-output t-string regressions all passed.",
+      "notes": "Not VERIFIED as complete: named Unicode escapes are rejected, invalid syntax alternatives are sampled rather than exhaustive, and full string.templatelib constructor/iteration/immutability behavior is not implemented."
+    },
+    "global_nonlocal_scope_declarations": {
+      "status": "TESTED",
+      "scope": "Python 3.15.2 global/nonlocal declarations: lexical binding validation and the tested global/nonlocal storage paths in functions, nested suites, and simple class bodies.",
+      "grammar_rules": [
+        "global_stmt",
+        "nonlocal_stmt"
+      ],
+      "evidence": "src/compiler/lexer.cpp; src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; examples/global_nonlocal.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2; 13 exact-output fixture differentials)",
+      "notes": "This is a tested subset, not full syntax or runtime compatibility. Known boundaries: nested class definitions and compound class suites are unsupported, class-suite nonlocal writes are not implemented, and the entire CPython symbol-table/error-location matrix has not been exhausted."
+    },
+    "async_comprehensions": {
+      "status": "TESTED",
+      "scope": "Differentially tested async list/set/dict comprehensions inside async function bodies, including filters, multiple async clauses, lambda defaults, nested function defaults, and decorator expressions, plus PEP 798 starred results and selected invalid context placements.",
+      "grammar_rules": [
+        "for_if_clauses",
+        "for_if_clause",
+        "listcomp"
+      ],
+      "evidence": "src/compiler/parser.cpp; src/compiler/codegen.cpp; examples/async_iterator_laziness.py; examples/python315_unpack_comprehensions.py; tests/run_python315_syntax_tests.sh; make test-python315-grammar (pinned CPython 3.15.2)",
+      "notes": "This is a tested subset, not general async or grammar completeness. Async generator expressions remain unsupported; cancellation and exception edges, exact scheduling/concurrency semantics, all comprehension nesting shapes, and the full async-iterator protocol are not exhaustively covered. List/dict/set comprehension targets use isolated per-comprehension scopes, including the same-name async target case in examples/async_iterator_laziness.py."
+    },
+    "suspension_restrictions_in_type_expressions": {
+      "status": "TESTED",
+      "scope": "Pinned CPython 3.15.2 rejection diagnostics for await/yield expressions in annotations, type aliases, TypeVar bounds/defaults, TypeVarTuple defaults, and ParamSpec defaults, plus async comprehensions in those type-expression contexts.",
+      "grammar_rules": [
+        "annotation",
+        "type_alias",
+        "type_params",
+        "type_param_bound",
+        "type_param_default",
+        "type_param_starred_default"
+      ],
+      "evidence": "src/compiler/parser.cpp; include/pytocppiler/parser.hpp; tests/run_python315_syntax_tests.sh (pinned CPython 3.15.2)",
+      "notes": "These are focused invalid-context probes, including cases nested in async functions; they do not establish full type-syntax coverage, every syntax-diagnostic location, or general yield-expression support."
+    },
+    "synchronous_generator_expressions": {
+      "status": "TESTED",
+      "scope": "Synchronous generator expressions with immediate outer-iterable/iterator acquisition, deferred clauses/filters/results, implicit target scope, captured cells, PEP 798 starred results, and PEP 572 walrus restrictions.",
+      "grammar_rules": [
+        "genexp"
+      ],
+      "evidence": "src/compiler/parser.cpp; include/pytocppiler/ast.hpp; src/compiler/codegen.cpp; runtime/pyrt.hpp; examples/generator_expression_laziness.py; examples/python315_unpack_comprehensions.py; examples/comprehension_scope_isolation.py; tests/run_python315_syntax_tests.sh (pinned CPython 3.15.2)",
+      "notes": "Focused synchronous subset, not full grammar/runtime verification. Async generator expressions (async for or deferred await) remain unsupported; awaits in the outer iterable execute immediately in the enclosing async function. The range builtin remains list-backed, generator objects lack throw/close cleanup, and the full genexp PEG production/diagnostic matrix is not exhaustively tested. Nested eager comprehensions have independent target scopes, including inside a deferred genexp body."
+    }
+  },
+  "policy": {
+    "default_stage_status": "not_assessed",
+    "note": "No syntax stage is considered supported merely because the compiler accepts a form. Add rule- or alternative-specific evidence only after inspecting the implementation and running relevant native and CPython 3.15.2 tests. T-string entries are deliberately partial and do not imply full Python 3.15.2 grammar or runtime coverage."
+  }
+}

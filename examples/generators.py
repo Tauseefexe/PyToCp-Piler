@@ -12,18 +12,16 @@
 # real interleaved point - only when the consumer actually resumes the
 # generator for its next value - rather than all at once up front.
 #
-# Disclosed, deliberate narrowings vs. real CPython: `.send(value)`/
-# `.throw()`/`.close()` are not implemented (a generator is only ever
-# consumed via the plain iterator protocol - `for`/`next()`/unpacking/
-# comprehensions); see examples/known_limitations/ for the one case
-# that's a hard compile error rather than silently different: `x = yield
-# value` (using `yield` as a value-producing expression anywhere other
-# than a bare expression-statement), since nothing can ever be "sent"
-# into a resume point without `.send()` support. `GeneratorExit` is not
-# injected into a generator that's abandoned mid-iteration and garbage-
-# collected without being fully drained (its `finally:` cleanup, if any,
-# simply never runs in that case - an already-rare, explicitly non-
-# deterministic-timing pattern in real Python too).
+# Ordinary `yield` expressions are supported in broader expression positions
+# and generator.send(value) resumes them with that value; see
+# examples/yield_expression_semantics.py,
+# examples/yield_expression_positions.py,
+# examples/yield_definition_contexts.py, and
+# examples/while_yield_expression.py for CPython-differential regressions.
+# Remaining narrowings: `.throw()` and
+# `.close()` are not implemented; pull-based `yield from` does not forward a
+# sent value to its delegate; and GeneratorExit is not injected into a
+# generator abandoned mid-iteration before it is fully drained.
 
 
 def count_up(n):

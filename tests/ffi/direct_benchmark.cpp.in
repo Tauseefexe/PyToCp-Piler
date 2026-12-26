@@ -1,0 +1,12 @@
+#include <cstdint>
+#include <iostream>
+
+extern "C" std::int32_t ffi_add_i32(std::int32_t left, std::int32_t right);
+
+int main() {
+    constexpr std::uint32_t iterations = @ITERATIONS@u;
+    std::uint64_t checksum = 0;
+    for (std::uint32_t i = 0; i < iterations; ++i)
+        checksum += static_cast<std::uint64_t>(ffi_add_i32(static_cast<std::int32_t>(i), 1));
+    std::cout << checksum << '\n';
+}

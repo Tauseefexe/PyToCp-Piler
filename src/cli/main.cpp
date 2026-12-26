@@ -24,8 +24,8 @@
 //                       exact compiler commands being run
 //   --debug            build with -g -O0 and sanitizers instead of
 //                       optimized flags (build/run only)
-//   --release          build only the fastest -march=native binary,
-//                       skipping the portable one (build/run only)
+//   --release          build only the fastest local profile (uses native CPU
+//                       tuning where the selected compiler supports it)
 //   --standalone       embed the entire runtime/pyrt.hpp into the generated
 //                       .cpp so it compiles standalone (no -I, no
 //                       PYTOCPILER_RUNTIME_PATH, no nearby runtime/ folder needed)
@@ -60,6 +60,7 @@
 #endif
 
 #include "pytocppiler/lexer.hpp"
+#include "pytocppiler/source_encoding.hpp"
 #include "pytocppiler/parser.hpp"
 #include "pytocppiler/codegen.hpp"
 #include "pytocppiler/diagnostics.hpp"
@@ -79,7 +80,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kVersion = "0.13.0";
+constexpr const char* kVersion = "0.13.0-preview.1";
 
 bool readFile(std::string const& path, std::string& out) {
     std::ifstream in(path, std::ios::binary);
@@ -313,13 +314,20 @@ std::optional<std::string> transpile(std::string const& inputPath, std::vector<s
         std::println(stderr, "error: cannot read file '{}'", inputPath);
         return std::nullopt;
     }
-    // Normalize CRLF/lone-CR line endings to plain LF before anything
-    // (diagnostics display, lexing) ever looks at this text - see
-    // `normalizeNewlines`'s doc comment in lexer.hpp for why this must
-    // happen here rather than being left to the lexer itself.
-    source = max::normalizeNewlines(std::move(source));
+    // Decode the PEP 263 source encoding cookie (and optional UTF-8 BOM)
+    // before universal-newline normalization and tokenization. Unsupported
+    // codecs are diagnosed explicitly; they are never silently interpreted
+    // as UTF-8.
+    max::PythonSourceDecodeResult decoded = max::decodePythonSource(std::move(source));
+    source = max::normalizeNewlines(std::move(decoded.text));
 
     max::DiagnosticEngine diags(inputPath, source);
+    if (!decoded.error.empty()) {
+        diags.error(decoded.errorLine, 1, std::move(decoded.error));
+        diags.printAll();
+        std::println(stderr, "{} error(s) while decoding source", diags.errorCount());
+        return std::nullopt;
+    }
     auto programOpt = lexAndParse(source, diags, verbose);
     if (!programOpt) return std::nullopt;
 
@@ -424,11 +432,32 @@ struct CompilerInfo {
 
 bool usesMsvcCommandLine(CompilerKind kind);
 
+// Linux ELF native builds can bypass PLT stubs for imported calls; keep this
+// host-only and out of cross-Windows builds. The generated FFI hot path uses
+// cached function pointers already, but this can help other runtime calls.
+std::string nativeNoPltFlag(CompilerInfo const& compiler) {
+#if defined(__linux__)
+    if (!compiler.crossWindows &&
+        (compiler.kind == CompilerKind::GCC || compiler.kind == CompilerKind::Clang))
+        return "-fno-plt ";
+#else
+    (void)compiler;
+#endif
+    return "";
+}
+
 std::string flagsFor(BuildProfile profile, CompilerInfo const& compiler) {
-    if (usesMsvcCommandLine(compiler.kind)) {
+    if (compiler.kind == CompilerKind::ClangCL) {
         switch (profile) {
             case BuildProfile::Portable: return "/O2 ";
-            case BuildProfile::Native:   return "/O2 ";
+            case BuildProfile::Native:   return "/O2 /clang:-O3 /clang:-march=native /clang:-funroll-loops ";
+            case BuildProfile::Debug:    return "/Zi /Od ";
+        }
+    }
+    if (compiler.kind == CompilerKind::MSVC) {
+        switch (profile) {
+            case BuildProfile::Portable: return "/O2 /GL /Gy /Gw ";
+            case BuildProfile::Native:   return "/O2 /GL /Gy /Gw ";
             case BuildProfile::Debug:    return "/Zi /Od ";
         }
     }
@@ -436,13 +465,13 @@ std::string flagsFor(BuildProfile profile, CompilerInfo const& compiler) {
     if (compiler.kind == CompilerKind::Clang) {
         switch (profile) {
             case BuildProfile::Portable: return "-O2 ";
-            case BuildProfile::Native:   return "-O3 -march=native -funroll-loops ";
+            case BuildProfile::Native:   return std::string("-O3 -march=native -flto -funroll-loops ") + nativeNoPltFlag(compiler);
             case BuildProfile::Debug:    return "-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer ";
         }
     }
     switch (profile) {
         case BuildProfile::Portable: return "-O2 -flto ";
-        case BuildProfile::Native:   return "-O3 -march=native -flto -funroll-loops ";
+        case BuildProfile::Native:   return std::string("-O3 -march=native -flto -funroll-loops ") + nativeNoPltFlag(compiler);
         case BuildProfile::Debug:    return "-g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer ";
     }
     return "-O2 ";
@@ -453,7 +482,9 @@ const char* labelFor(BuildProfile profile, CompilerInfo const& compiler) {
         case BuildProfile::Portable:
             return usesMsvcCommandLine(compiler.kind) ? "portable optimized build (/O2)" : "portable optimized build";
         case BuildProfile::Native:
-            return usesMsvcCommandLine(compiler.kind) ? "optimized MSVC/Clang-CL build" : "local -march=native build (THIS PC ONLY, do not share)";
+            if (compiler.kind == CompilerKind::MSVC) return "optimized MSVC build (/O2, LTCG)";
+            if (compiler.kind == CompilerKind::ClangCL) return "local Clang-CL -march=native build (THIS PC ONLY, do not share)";
+            return "local -march=native build (THIS PC ONLY, do not share)";
         case BuildProfile::Debug:
             if (usesMsvcCommandLine(compiler.kind)) return "debug build (/Zi, /Od)";
             return compiler.crossWindows ? "debug build (-g, -O0)" : "debug build (-g, -O0, sanitizers enabled)";
@@ -794,6 +825,18 @@ std::string windowsExtraFlags(TargetOS target, CompilerInfo const& compiler) {
     return "-static -static-libgcc -static-libstdc++ -s ";
 }
 
+// POSIX dynamic loading is in libc on newer Linux releases but remains in
+// libdl on older supported toolchains. Windows resolves LoadLibrary/GetProcAddress
+// from the system libraries already linked by the platform toolchain.
+std::string nativeRuntimeLinkFlags(TargetOS target) {
+#if defined(__linux__)
+    if (target == TargetOS::Host) return " -ldl";
+#else
+    (void)target;
+#endif
+    return "";
+}
+
 // Compiles `cppPath` into `exePath` using the selected compiler's native
 // command-line dialect and the requested optimization profile. A standalone
 // source omits the runtime include path; other generated programs need it.
@@ -805,11 +848,13 @@ bool compileOne(std::string const& cppPath, std::string const& exePath, fs::path
         cmd += " /nologo /std:c++latest /EHsc /W4 ";
         if (fs::exists(runtimeDir)) cmd += "/I" + shQuote(runtimeDir.string()) + " ";
         cmd += flagsFor(profile, compiler) + shQuote(cppPath) + " /Fe:" + shQuote(exePath);
+        if (compiler.kind == CompilerKind::MSVC && profile != BuildProfile::Debug)
+            cmd += " /link /LTCG /OPT:REF";
     } else {
         cmd += " -std=c++23 -Wall -Wextra ";
         if (fs::exists(runtimeDir)) cmd += "-I" + shQuote(runtimeDir.string()) + " ";
         cmd += flagsFor(profile, compiler) + windowsExtraFlags(target, compiler) +
-               shQuote(cppPath) + " -o " + shQuote(exePath);
+               shQuote(cppPath) + nativeRuntimeLinkFlags(target) + " -o " + shQuote(exePath);
     }
     std::string targetNote = target == TargetOS::Windows
         ? (compiler.crossWindows ? " (Windows x64 cross-compile)" : " (Windows x64 target)")
@@ -1064,13 +1109,19 @@ int runInspect(std::string const& inputPath, std::vector<std::string> const& imp
         std::println(stderr, "error: cannot read file '{}'", inputPath);
         return 1;
     }
-    source = max::normalizeNewlines(std::move(source)); // see lexer.hpp's doc comment
+    max::PythonSourceDecodeResult decoded = max::decodePythonSource(std::move(source));
+    source = max::normalizeNewlines(std::move(decoded.text));
 
     std::size_t lineCount = countLines(source);
     std::println("File: {}", inputPath);
     std::println("  {} source line(s)", lineCount);
 
     max::DiagnosticEngine diags(inputPath, source);
+    if (!decoded.error.empty()) {
+        diags.error(decoded.errorLine, 1, std::move(decoded.error));
+        diags.printAll();
+        return 1;
+    }
     auto programOpt = lexAndParse(source, diags, verbose);
     if (!programOpt) {
         std::println(stderr, "");

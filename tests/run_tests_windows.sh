@@ -145,6 +145,15 @@ for py in "$ROOT"/examples/*.py; do
 done
 
 echo ""
+echo "=== ctypes scalar FFI (Windows x64 DLL via MinGW/Wine) ==="
+if PYTHON="$PYTHON" MINGW_CXX="$MINGW_CXX" bash "$ROOT/tests/run_ctypes_tests.sh" windows; then
+    pass=$((pass+1))
+else
+    echo "  FAIL: Windows ctypes/FFI integration test"
+    fail=$((fail+1))
+fi
+
+echo ""
 echo "============================================="
 echo "Windows (MinGW-w64 cross-compile + Wine): Passed: $pass  Failed: $fail  Skipped: $skip"
 echo "============================================="

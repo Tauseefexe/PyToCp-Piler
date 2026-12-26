@@ -2,6 +2,8 @@
 #include "pytocppiler/lexer.hpp"
 #include <format>
 #include <cctype>
+#include <algorithm>
+#include <unordered_set>
 
 namespace max {
 
@@ -187,19 +189,19 @@ Stmt Parser::parseStmt() {
     if (check(TokenType::Name) && peek().text == "type" && looksLikeTypeAliasStatement()) return parseTypeAliasStmt();
     if (check(TokenType::KwReturn)) return parseReturnStmt();
     if (check(TokenType::KwYield)) {
-        int line = peek().line;
-        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line;
+        int line = peek().line, col = peek().col;
+        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line; s.col = col;
         s.exprStmtValue = parseExpr(); // parseExpr()'s own KwYield check builds the Yield node
         expectStmtEnd();
         return s;
     }
     if (check(TokenType::KwBreak)) {
-        Stmt s; s.kind = StmtKind::Break; s.line = peek().line;
+        Stmt s; s.kind = StmtKind::Break; s.line = peek().line; s.col = peek().col;
         advance(); expectStmtEnd();
         return s;
     }
     if (check(TokenType::KwContinue)) {
-        Stmt s; s.kind = StmtKind::Continue; s.line = peek().line;
+        Stmt s; s.kind = StmtKind::Continue; s.line = peek().line; s.col = peek().col;
         advance(); expectStmtEnd();
         return s;
     }
@@ -207,6 +209,7 @@ Stmt Parser::parseStmt() {
         Stmt s;
         s.kind = check(TokenType::KwGlobal) ? StmtKind::Global : StmtKind::Nonlocal;
         s.line = peek().line;
+        s.col = peek().col;
         advance();
         for (;;) {
             Token const& nameTok = expect(TokenType::Name, "identifier");
@@ -217,12 +220,12 @@ Stmt Parser::parseStmt() {
         return s;
     }
     if (check(TokenType::KwPass)) {
-        Stmt s; s.kind = StmtKind::Pass; s.line = peek().line;
+        Stmt s; s.kind = StmtKind::Pass; s.line = peek().line; s.col = peek().col;
         advance(); expectStmtEnd();
         return s;
     }
     if (check(TokenType::KwAssert)) {
-        Stmt s; s.kind = StmtKind::Assert; s.line = peek().line;
+        Stmt s; s.kind = StmtKind::Assert; s.line = peek().line; s.col = peek().col;
         advance();
         s.cond = parseExpr();
         if (match(TokenType::Comma)) s.assertMsg = parseExpr();
@@ -230,7 +233,7 @@ Stmt Parser::parseStmt() {
         return s;
     }
     if (check(TokenType::KwDel)) {
-        Stmt s; s.kind = StmtKind::Del; s.line = peek().line;
+        Stmt s; s.kind = StmtKind::Del; s.line = peek().line; s.col = peek().col;
         advance();
         for (;;) {
             s.delTargets.push_back(parseOr());
@@ -248,13 +251,12 @@ Stmt Parser::parseStmt() {
     // Bare string-literal expression statement - most commonly a docstring
     // (module/function/class-level `"""..."""` right after the `:`/at the
     // top of the file). Python evaluates it as an ordinary (unused)
-    // expression statement; we don't yet support `__doc__` attribute
-    // access, so this is simply parsed and its value discarded, matching
-    // CPython's runtime behavior (the string has no side effect) if not
-    // its introspection behavior.
-    if (check(TokenType::Str) || check(TokenType::FString) || check(TokenType::BytesStr)) {
-        int line = peek().line;
-        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line;
+    // expression statement; t-strings also belong here, but unlike ordinary
+    // string literals they are never a `__doc__` value.
+    if (check(TokenType::Str) || check(TokenType::FString) || check(TokenType::TString) ||
+        check(TokenType::BytesStr)) {
+        int line = peek().line, col = peek().col;
+        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line; s.col = col;
         s.exprStmtValue = parseExpr();
         expectStmtEnd();
         return s;
@@ -278,8 +280,9 @@ Stmt Parser::parseStmt() {
         check(TokenType::Minus) || check(TokenType::Plus) || check(TokenType::Tilde) ||
         check(TokenType::LParen) || check(TokenType::LBracket) || check(TokenType::LBrace) ||
         check(TokenType::KwLambda) || check(TokenType::KwAwait) || check(TokenType::KwNot) ||
-        check(TokenType::KwTrue) || check(TokenType::KwFalse) || check(TokenType::Ellipsis)) {
-        int line = peek().line;
+        check(TokenType::KwTrue) || check(TokenType::KwFalse) || check(TokenType::KwNone) ||
+        check(TokenType::Ellipsis)) {
+        int line = peek().line, col = peek().col;
         bool parenOrBracketLead = check(TokenType::LParen) || check(TokenType::LBracket);
         ExprPtr e = parseExprOrTuple();
         // A fully-parenthesized/bracketed assignment target - e.g. real
@@ -295,12 +298,17 @@ Stmt Parser::parseStmt() {
         if (parenOrBracketLead && check(TokenType::Assign)) {
             if (auto target = exprToAssignTarget(e.get())) {
                 advance(); // '='
-                Stmt s; s.kind = StmtKind::Assign; s.line = line;
-                if (!target->isTuple && !target->isSubscript && !target->isAttribute) {
+                Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
+                if (!target->isTuple && !target->isSubscript && !target->isSlice && !target->isAttribute) {
                     s.name = target->name;
                 } else if (target->isSubscript) {
                     s.subscriptTargetContainer = std::move(target->subscriptContainer);
                     s.subscriptTargetIndex = std::move(target->subscriptIndex);
+                } else if (target->isSlice) {
+                    s.sliceTargetContainer = std::move(target->sliceContainer);
+                    s.sliceTargetStart = std::move(target->sliceStart);
+                    s.sliceTargetStop = std::move(target->sliceStop);
+                    s.sliceTargetStep = std::move(target->sliceStep);
                 } else if (target->isAttribute) {
                     s.attrTargetObject = std::move(target->attrObject);
                     s.attrTargetName = target->attrName;
@@ -321,7 +329,7 @@ Stmt Parser::parseStmt() {
             }
             diags_.error(line, 1, "cannot assign to this expression");
         }
-        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line;
+        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line; s.col = col;
         s.exprStmtValue = std::move(e);
         expectStmtEnd();
         return s;
@@ -336,17 +344,59 @@ Stmt Parser::parseStmt() {
     return s;
 }
 
-std::string Parser::parseTypeHintText() {
-    int depth = 0;
-    while (!check(TokenType::EndOfFile)) {
-        if (depth == 0 && (check(TokenType::Comma) || check(TokenType::RParen) ||
-                            check(TokenType::Assign) || check(TokenType::Colon) || check(TokenType::Newline)))
-            break;
-        if (check(TokenType::LBracket) || check(TokenType::LParen)) depth++;
-        else if (check(TokenType::RBracket) || check(TokenType::RParen)) depth--;
-        advance();
+void Parser::rejectSuspensionInTypeTokens(std::size_t begin, std::size_t end,
+                                          std::string const& context) {
+    end = std::min(end, toks_.size());
+    // Async comprehensions introduce an implicit asynchronous scope, which
+    // annotation/type-expression scopes do not permit, even when the source
+    // expression is written inside an async function.
+    for (std::size_t i = begin; i + 1 < end; ++i) {
+        if (toks_[i].type == TokenType::KwAsync && toks_[i + 1].type == TokenType::KwFor) {
+            diags_.error(toks_[i].line, toks_[i].col,
+                "asynchronous comprehension outside of an asynchronous function");
+            return;
+        }
     }
-    return "annotated";
+    for (std::size_t i = begin; i < end; ++i) {
+        Token const& token = toks_[i];
+        if (token.type == TokenType::KwAwait) {
+            diags_.error(token.line, token.col,
+                std::format("await expression cannot be used within {}", context));
+            return;
+        }
+        if (token.type == TokenType::KwYield) {
+            diags_.error(token.line, token.col,
+                std::format("yield expression cannot be used within {}", context));
+            return;
+        }
+    }
+}
+
+std::string Parser::parseTypeHintText(std::string const& context) {
+    std::size_t const begin = pos_;
+    if (check(TokenType::Comma) || check(TokenType::RParen) || check(TokenType::RBracket) ||
+        check(TokenType::Assign) || check(TokenType::Colon) || check(TokenType::Newline) ||
+        check(TokenType::EndOfFile)) {
+        Token const& t = peek();
+        diags_.error(t.line, t.col, "expected a type expression after annotation marker");
+        return {};
+    }
+
+    // Annotation grammar uses a Python expression, not an arbitrary run of
+    // balanced tokens. Reusing the expression parser validates nested
+    // subscripts/calls/unions/conditionals and leaves the enclosing comma,
+    // default '=', closing delimiter, or suite ':' for its caller.
+    (void)parseExpr();
+    rejectSuspensionInTypeTokens(begin, pos_, context);
+
+    std::string source;
+    for (std::size_t i = begin; i < pos_ && i < toks_.size(); ++i) {
+        Token const& token = toks_[i];
+        if (token.type == TokenType::Newline || token.type == TokenType::EndOfFile) continue;
+        if (!source.empty()) source.push_back(' ');
+        source += token.text;
+    }
+    return source;
 }
 
 AssignTarget Parser::parseOneAssignTarget(bool& ok) {
@@ -372,7 +422,8 @@ AssignTarget Parser::parseOneAssignTarget(bool& ok) {
     // `foo()` also start with a Name) - so only take the fast bare-name
     // path when the name is NOT immediately followed by `.`/`[` (which
     // would make it a Subscript/Attribute target instead, see below).
-    if (check(TokenType::Name) && peek(1).type != TokenType::Dot && peek(1).type != TokenType::LBracket) {
+    if (check(TokenType::Name) && peek(1).type != TokenType::Dot &&
+        peek(1).type != TokenType::LBracket && peek(1).type != TokenType::LParen) {
         t.name = advance().text;
         t.isTuple = false;
         ok = true;
@@ -381,15 +432,25 @@ AssignTarget Parser::parseOneAssignTarget(bool& ok) {
     // One element of a multi-target tuple-unpack assignment can itself be
     // a subscript or attribute target, not just a bare name - e.g. real
     // CPython stdlib code like `item, heap[0] = heap[0], item` (heapq.py)
-    // or `a.x, b.y = b.y, a.x`. Parse the whole postfix chain (so
-    // `a.b[c].d` works too) and classify the result; anything else
-    // (a bare Call, a BinOp, ...) is not a valid assignment target.
+    // or `a.x, b.y = b.y, a.x`. Parse the whole postfix chain (including
+    // a call used as a receiver, e.g. `get_container()[index]`) and classify
+    // the result; anything else (a bare Call, a BinOp, ...) is not a valid
+    // assignment target.
     if (check(TokenType::Name)) {
         ExprPtr e = parsePostfix();
         if (e->kind == ExprKind::Subscript && !e->isSlice) {
             t.isSubscript = true;
             t.subscriptContainer = std::move(e->lhs);
             t.subscriptIndex = std::move(e->rhs);
+            ok = true;
+            return t;
+        }
+        if (e->kind == ExprKind::Subscript && e->isSlice) {
+            t.isSlice = true;
+            t.sliceContainer = std::move(e->lhs);
+            t.sliceStart = std::move(e->sliceStart);
+            t.sliceStop = std::move(e->sliceStop);
+            t.sliceStep = std::move(e->sliceStep);
             ok = true;
             return t;
         }
@@ -400,10 +461,10 @@ AssignTarget Parser::parseOneAssignTarget(bool& ok) {
             ok = true;
             return t;
         }
-        // A slice target (`a[1:2], b = ...`) or anything else postfix
-        // can produce (a bare Call, etc.) isn't a supported tuple-unpack
-        // element - report failure so the speculative caller can
-        // correctly reject/fall back rather than silently miscompiling.
+        // Anything else postfix parsing can produce (a bare Call, a
+        // non-target Attribute/Call shape, etc.) isn't a supported
+        // tuple-unpack element - report failure so the speculative caller
+        // can correctly reject/fall back rather than silently miscompiling.
         ok = false;
         return t;
     }
@@ -435,7 +496,7 @@ std::optional<std::vector<AssignTarget>> Parser::tryParseNestedTargetList() {
     std::size_t save = pos_;
     std::vector<AssignTarget> items;
     bool sawNesting = false;
-    bool anyComplex = false; // saw a Subscript/Attribute element anywhere in the list - see below
+    bool anyComplex = false; // saw a Subscript/Slice/Attribute element anywhere in the list - see below
     bool trailingComma = false;
     int starCount = 0;
     for (;;) {
@@ -444,7 +505,7 @@ std::optional<std::vector<AssignTarget>> Parser::tryParseNestedTargetList() {
         if (!ok) { pos_ = save; return std::nullopt; }
         if (t.isTuple) sawNesting = true;
         if (t.isStarred) { sawNesting = true; starCount++; } // a flat `a, *b, c = ...` also needs this richer path
-        if (t.isSubscript || t.isAttribute) anyComplex = true;
+        if (t.isSubscript || t.isSlice || t.isAttribute) anyComplex = true;
         items.push_back(std::move(t));
         if (match(TokenType::Comma)) {
             if (check(TokenType::Assign)) { trailingComma = true; break; } // trailing comma: `a, (b, c), = ...`
@@ -468,16 +529,14 @@ std::optional<std::vector<AssignTarget>> Parser::tryParseNestedTargetList() {
     if (items.size() == 1 && trailingComma) sawNesting = true;
     // Only commit to this path when real nesting is present - a flat
     // `a, b = ...` list (or a bare single name) keeps using the simpler,
-    // pre-existing `Stmt::targets` path below instead. A Subscript/
-    // Attribute element (`item, heap[0] = heap[0], item`, `a.x, b.y =
-    // b.y, a.x`) only needs this richer destructuring path when it's
-    // genuinely part of a multi-element tuple-unpack - a LONE Subscript/
-    // Attribute target (`heap[0] = value`, `a.x = value`, no comma at
-    // all) must keep using the simpler, pre-existing plain-assignment
-    // path below instead (that path's `pyrt::setItem`/attribute-store
-    // codegen is a direct single-value store, NOT an iterable-unpack -
-    // routing a solitary target through here would wrongly demand
-    // `value` be a 1-element iterable via `unpackExact`).
+    // pre-existing `Stmt::targets` path below instead. A Subscript/Slice/
+    // Attribute element (`item, heap[0] = ...`, `a, heap[1:2] = ...`,
+    // `a.x, b.y = ...`) only needs this richer destructuring path when
+    // genuinely part of a multi-element tuple-unpack - a lone complex
+    // target (`heap[0] = value`, `heap[1:2] = value`, `a.x = value`, no
+    // comma at all) must keep using the simpler plain-assignment path
+    // below instead, whose codegen performs a direct single-value store
+    // rather than an iterable-unpack.
     if (anyComplex && items.size() > 1) sawNesting = true;
     if (!sawNesting) { pos_ = save; return std::nullopt; }
     if (starCount > 1) diags_.error(peek().line, peek().col, "multiple starred expressions in assignment");
@@ -492,7 +551,7 @@ std::optional<std::vector<AssignTarget>> Parser::tryParseNestedTargetList() {
 // leading token is `(`/`[` rather than a Name - see parseSimpleStmt's
 // comment on why that one shape can't go through parseNameLedStmt's
 // tryParseNestedTargetList the way a leading-Name target can). Handles
-// Name/Subscript/Attribute leaves and recurses through TupleLit/ListLit/
+// Name/Subscript/Slice/Attribute leaves and recurses through TupleLit/ListLit/
 // Group/Starred wrapper nodes exactly like parseOneAssignTarget's own
 // shapes; returns std::nullopt for anything else (a Call, a BinOp, ...),
 // matching real Python's "cannot assign to ..." SyntaxError for an
@@ -507,6 +566,14 @@ std::optional<AssignTarget> Parser::exprToAssignTarget(Expr* e) {
         AssignTarget t; t.isSubscript = true;
         t.subscriptContainer = std::move(e->lhs);
         t.subscriptIndex = std::move(e->rhs);
+        return t;
+    }
+    if (e->kind == ExprKind::Subscript && e->isSlice) {
+        AssignTarget t; t.isSlice = true;
+        t.sliceContainer = std::move(e->lhs);
+        t.sliceStart = std::move(e->sliceStart);
+        t.sliceStop = std::move(e->sliceStop);
+        t.sliceStep = std::move(e->sliceStep);
         return t;
     }
     if (e->kind == ExprKind::Attribute) {
@@ -585,7 +652,7 @@ void Parser::buildChainedTargets(Stmt& s, std::vector<ExprPtr>& extraTargets, in
 }
 
 Stmt Parser::parseNameLedStmt() {
-    int line = peek().line;
+    int line = peek().line, col = peek().col;
 
     // Nested tuple-unpack assignment: `a, (b, c) = ...`, `(a, b), c = ...`
     // when the statement starts with a bare name (the `(a, b), c = ...`
@@ -594,7 +661,7 @@ Stmt Parser::parseNameLedStmt() {
     // Name token - that form is rare enough in practice to accept as a
     // known, narrow gap for now).
     if (auto nested = tryParseNestedTargetList()) {
-        Stmt s; s.kind = StmtKind::Assign; s.line = line;
+        Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
         s.nestedTargets = std::move(*nested);
         // This nested/starred primary target can itself be chained with
         // further `= ...` targets, exactly like the bare-name-tuple path
@@ -624,7 +691,7 @@ Stmt Parser::parseNameLedStmt() {
             break;
         }
         if (collected.size() >= 2 && scan < toks_.size() && toks_[scan].type == TokenType::Assign) {
-            Stmt s; s.kind = StmtKind::Assign; s.line = line;
+            Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
             s.targets = std::move(collected);
             pos_ = scan;
             advance(); // '='
@@ -663,21 +730,23 @@ Stmt Parser::parseNameLedStmt() {
     // fix, which is strictly worse than a silent, correct no-op.
     if (target->kind == ExprKind::Name && check(TokenType::Colon)) {
         advance();
-        parseTypeHintText();
+        std::string annotationSource = parseTypeHintText();
         if (!check(TokenType::Assign)) {
             // Bare annotation, no value: `x: int` on its own. See
             // `isBareAnnotation`'s doc comment (ast.hpp) for why `name`
             // is still recorded even though this is a no-op everywhere
             // except `@dataclass` field synthesis.
-            Stmt s; s.kind = StmtKind::Pass; s.line = line;
+            Stmt s; s.kind = StmtKind::Pass; s.line = line; s.col = col;
             s.name = target->strVal;
+            s.annotationSource = std::move(annotationSource);
             s.isBareAnnotation = true;
             expectStmtEnd();
             return s;
         }
-        Stmt s; s.kind = StmtKind::Assign; s.line = line;
+        Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
         s.name = target->strVal;
         s.typeHint = "annotated";
+        s.annotationSource = std::move(annotationSource);
         expect(TokenType::Assign, "'='");
         s.value = parseExprOrTuple();
         expectStmtEnd();
@@ -691,13 +760,15 @@ Stmt Parser::parseNameLedStmt() {
     // applies when there's no '='.
     if (target->kind == ExprKind::Attribute && check(TokenType::Colon)) {
         advance();
-        parseTypeHintText();
+        std::string annotationSource = parseTypeHintText();
         if (!check(TokenType::Assign)) {
-            Stmt s; s.kind = StmtKind::Pass; s.line = line;
+            Stmt s; s.kind = StmtKind::Pass; s.line = line; s.col = col;
+            s.annotationSource = std::move(annotationSource);
             expectStmtEnd();
             return s;
         }
-        Stmt s; s.kind = StmtKind::Assign; s.line = line;
+        Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
+        s.annotationSource = std::move(annotationSource);
         s.attrTargetObject = std::move(target->lhs);
         s.attrTargetName = target->strVal;
         expect(TokenType::Assign, "'='");
@@ -726,7 +797,7 @@ Stmt Parser::parseNameLedStmt() {
 
     if (augOp) {
         advance();
-        Stmt s; s.kind = StmtKind::AugAssign; s.line = line;
+        Stmt s; s.kind = StmtKind::AugAssign; s.line = line; s.col = col;
         s.augOp = *augOp;
         if (target->kind == ExprKind::Name) {
             s.name = target->strVal;
@@ -750,7 +821,7 @@ Stmt Parser::parseNameLedStmt() {
     }
 
     if (match(TokenType::Assign)) {
-        Stmt s; s.kind = StmtKind::Assign; s.line = line;
+        Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col;
         if (target->kind == ExprKind::Name) {
             s.name = target->strVal;
         } else if (target->kind == ExprKind::Subscript && !target->isSlice) {
@@ -802,13 +873,13 @@ Stmt Parser::parseNameLedStmt() {
     // '<'/'=='/'+' at end of statement" diagnostic).
     if (!check(TokenType::Newline) && !check(TokenType::EndOfFile)) {
         pos_ = nameLedStart_;
-        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line;
+        Stmt s; s.kind = StmtKind::ExprStmt; s.line = line; s.col = col;
         s.exprStmtValue = parseExprOrTuple();
         expectStmtEnd();
         return s;
     }
 
-    Stmt s; s.kind = StmtKind::ExprStmt; s.line = line;
+    Stmt s; s.kind = StmtKind::ExprStmt; s.line = line; s.col = col;
     s.exprStmtValue = std::move(target);
     expectStmtEnd();
     return s;
@@ -817,6 +888,7 @@ Stmt Parser::parseNameLedStmt() {
 Stmt Parser::parseIfStmt() {
     Stmt s;
     s.line = peek().line;
+    s.col = peek().col;
     s.kind = StmtKind::If;
     advance(); // 'if' or 'elif'
     s.cond = parseExpr();
@@ -870,7 +942,7 @@ Stmt Parser::parseAsyncStmt(std::vector<ExprPtr> decs) {
 }
 
 Stmt Parser::parseForStmt() {
-    Stmt s; s.kind = StmtKind::For; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::For; s.line = peek().line; s.col = peek().col;
     advance(); // 'for'
     // Loop targets: one or more comma-separated targets, each either a
     // plain name or a parenthesized/bracketed nested pattern (e.g.
@@ -883,7 +955,7 @@ Stmt Parser::parseForStmt() {
         bool ok = false;
         AssignTarget t = parseOneAssignTarget(ok);
         if (!ok) { diags_.error(peek().line, peek().col, std::format("expected loop variable name but found {}", tokenTypeName(peek().type))); break; }
-        if (t.isTuple || t.isStarred) anyNested = true;
+        if (t.isTuple || t.isStarred || t.isSubscript || t.isSlice || t.isAttribute) anyNested = true;
         items.push_back(std::move(t));
         if (!match(TokenType::Comma)) break;
     }
@@ -930,7 +1002,7 @@ std::vector<CompClause> Parser::parseCompClauses() {
                 diags_.error(peek().line, peek().col, std::format("expected loop variable name but found {}", tokenTypeName(peek().type)));
                 break;
             }
-            if (t.isTuple || t.isStarred) anyNested = true;
+            if (t.isTuple || t.isStarred || t.isSubscript || t.isSlice || t.isAttribute) anyNested = true;
             items.push_back(std::move(t));
             if (!match(TokenType::Comma)) break;
         }
@@ -948,7 +1020,7 @@ std::vector<CompClause> Parser::parseCompClauses() {
 }
 
 Stmt Parser::parseWhileStmt() {
-    Stmt s; s.kind = StmtKind::While; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::While; s.line = peek().line; s.col = peek().col;
     advance(); // 'while'
     s.cond = parseExpr();
     expect(TokenType::Colon, "':'");
@@ -972,7 +1044,7 @@ std::vector<ExprPtr> Parser::parseDecorators() {
 }
 
 Stmt Parser::parseRaiseStmt() {
-    Stmt s; s.kind = StmtKind::Raise; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::Raise; s.line = peek().line; s.col = peek().col;
     advance(); // 'raise'
     if (!check(TokenType::Newline) && !check(TokenType::EndOfFile)) {
         s.value = parseOr();
@@ -990,18 +1062,18 @@ Stmt Parser::parseRaiseStmt() {
 // ClassDef comment and pyrt::classMRO). `class Name(object):` is accepted
 // and `object` is simply omitted from the base list (every class
 // implicitly "is-a" object anyway, and `object` has no methods/
-// attributes of its own in this engine). PEP 695 `class C[T]:` generic
-// type-parameter lists are parsed and discarded (erased, not enforced -
-// see `skipGenericTypeParamList`'s comment). A keyword argument in the
+// attributes of its own in this engine). PEP 695 `class C[T]:` parameter
+// lists are parsed and retained in `Stmt::typeParams`; runtime generic
+// metadata is still a disclosed limitation. A keyword argument in the
 // base list (most commonly `metaclass=...`) is parsed and its value
 // discarded rather than rejected - see the inline comment at that branch
 // below for why. A base that is anything other than a bare name is still
 // rejected with a clear diagnostic.
 Stmt Parser::parseClassStmt() {
-    Stmt s; s.kind = StmtKind::ClassDef; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::ClassDef; s.line = peek().line; s.col = peek().col;
     advance(); // 'class'
     s.name = expect(TokenType::Name, "class name").text;
-    skipGenericTypeParamList(); // PEP 695 `class C[T]:` - parsed and discarded, see its doc comment
+    s.typeParams = parseGenericTypeParamList(); // PEP 695 parameters are retained in the AST
     if (match(TokenType::LParen)) {
         while (!check(TokenType::RParen) && !check(TokenType::EndOfFile)) {
             Token baseTok = expect(TokenType::Name, "base class name");
@@ -1028,16 +1100,16 @@ Stmt Parser::parseClassStmt() {
             // A subscripted base - overwhelmingly `Generic[T]`/
             // `Protocol[T]`/`Generic[T, U]` (PEP 484 generic base
             // classes, from `typing`), occasionally a user's own custom
-            // `Generic`-like base. This engine's class model has no
-            // runtime type-parameter substitution at all (exactly like
-            // PEP 695 `class C[T]:` just above, and every other type
-            // hint in this engine - see `parseTypeHintText`'s doc
-            // comment), so the subscript is parsed and discarded
-            // (erased) here rather than rejected: `class Stack(Generic
-            // [T]):` behaves exactly like `class Stack(Generic):`, with
-            // `Generic`/`Protocol` kept as plain, real (empty) base
-            // classes by the typing shim.
-            if (check(TokenType::LBracket)) skipGenericTypeParamList();
+            // `Generic`-like base. Runtime type-parameter substitution is
+            // not modeled, but the subscript contents are parsed as a real
+            // expression/tuple so malformed type syntax is not silently
+            // skipped. `class Stack(Generic[T]):` still lowers to the
+            // current base-class model, with `Generic`/`Protocol` supplied
+            // by the typing shim.
+            if (match(TokenType::LBracket)) {
+                (void)parseExprOrTuple();
+                expect(TokenType::RBracket, "']'");
+            }
             if (check(TokenType::Assign)) {
                 // A keyword argument in the base list - most commonly
                 // `metaclass=SomeMeta`, occasionally a genuinely custom
@@ -1120,7 +1192,7 @@ std::string Parser::parseDottedModuleName() {
 }
 
 Stmt Parser::parseImportStmt() {
-    Stmt s; s.kind = StmtKind::Import; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::Import; s.line = peek().line; s.col = peek().col;
     advance(); // 'import'
     for (;;) {
         ImportAlias ia;
@@ -1137,7 +1209,7 @@ Stmt Parser::parseImportStmt() {
 }
 
 Stmt Parser::parseFromImportStmt() {
-    Stmt s; s.kind = StmtKind::ImportFrom; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::ImportFrom; s.line = peek().line; s.col = peek().col;
     advance(); // 'from'
     // Relative imports are valid Python grammar even though this engine's
     // flat, single-file module model cannot resolve them. Preserve their
@@ -1219,7 +1291,7 @@ bool Parser::looksLikeParenthesizedWithItems() const {
 // same per-item `parseExpr()` call already handling it (parens around a
 // plain expression are just ordinary grouping there).
 Stmt Parser::parseWithStmt() {
-    Stmt s; s.kind = StmtKind::With; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::With; s.line = peek().line; s.col = peek().col;
     advance(); // 'with'
     bool parenWrapped = check(TokenType::LParen) && looksLikeParenthesizedWithItems();
     if (parenWrapped) advance(); // consume the wrapping '('
@@ -1283,7 +1355,7 @@ bool Parser::looksLikeMatchStatement() const {
 }
 
 Stmt Parser::parseMatchStmt() {
-    Stmt s; s.kind = StmtKind::Match; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::Match; s.line = peek().line; s.col = peek().col;
     advance(); // 'match' (soft keyword - tokenized as an ordinary Name)
     s.matchSubject = parseExprOrTuple();
     expect(TokenType::Colon, "':'");
@@ -1293,6 +1365,7 @@ Stmt Parser::parseMatchStmt() {
     while (check(TokenType::Name) && peek().text == "case") {
         MatchCase mc;
         mc.line = peek().line;
+        mc.col = peek().col;
         advance(); // 'case'
         mc.pattern = parseCasePatterns();
         if (check(TokenType::KwIf)) {
@@ -1406,7 +1479,7 @@ ExprPtr Parser::parsePatternLiteralExpr() {
         e->kind = ExprKind::BoolLit; e->boolVal = (t.type == TokenType::KwTrue); e->line = t.line; e->col = t.col;
         return e;
     }
-    if (check(TokenType::Name) && t.text == "None") {
+    if (check(TokenType::KwNone)) {
         advance();
         auto e = std::make_unique<Expr>();
         e->kind = ExprKind::NoneLit; e->line = t.line; e->col = t.col;
@@ -1597,8 +1670,8 @@ Pattern Parser::parseClosedPattern() {
         return p;
     }
     if (check(TokenType::Int) || check(TokenType::Float) || check(TokenType::Str) ||
-        check(TokenType::KwTrue) || check(TokenType::KwFalse) || check(TokenType::Minus) ||
-        (check(TokenType::Name) && peek().text == "None")) {
+        check(TokenType::KwTrue) || check(TokenType::KwFalse) || check(TokenType::KwNone) ||
+        check(TokenType::Minus)) {
         p.kind = PatternKind::Literal;
         p.literalValue = parsePatternLiteralExpr();
         return p;
@@ -1658,7 +1731,7 @@ std::string Parser::parseExceptTypeName() {
 }
 
 Stmt Parser::parseTryStmt() {
-    Stmt s; s.kind = StmtKind::Try; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::Try; s.line = peek().line; s.col = peek().col;
     advance(); // 'try'
     expect(TokenType::Colon, "':'");
     s.thenBody = parseSuite();
@@ -1666,6 +1739,7 @@ Stmt Parser::parseTryStmt() {
     while (check(TokenType::KwExcept)) {
         ExceptClause cl;
         cl.line = peek().line;
+        cl.col = peek().col;
         advance(); // 'except'
         if (check(TokenType::Star)) { advance(); cl.isStarred = true; }
         (cl.isStarred ? sawStarred : sawPlain) = true;
@@ -1728,23 +1802,22 @@ bool Parser::looksLikeTypeAliasStatement() const {
 }
 
 Stmt Parser::parseTypeAliasStmt() {
-    int line = peek().line;
+    int line = peek().line, col = peek().col;
     advance(); // 'type' (soft keyword)
     std::string aliasName = expect(TokenType::Name, "type alias name").text;
-    skipGenericTypeParamList();
+    std::vector<TypeParam> typeParams = parseGenericTypeParamList();
     expect(TokenType::Assign, "'='");
-    parseExpr(); // the aliased type expression - parsed (for diagnostics on malformed syntax) and discarded
+    std::string aliasValueSource = parseTypeHintText("a type alias");
     expectStmtEnd();
-    // Binds `aliasName` to a real, bare-referenceable value matching
-    // CPython's `typing.TypeAliasType` in its two observable-at-runtime
-    // behaviors (printing shows the bare name; calling it raises
-    // `TypeError: 'typing.TypeAliasType' object is not callable`) - see
-    // `pyrt::makeTypeAlias`'s doc comment for the full rationale. The
-    // aliased expression's actual value is never computed/stored (this
-    // engine already erases every other type-hint/annotation the exact
-    // same way) - a disclosed narrowing that only matters for the rare
-    // case of code introspecting `NAME.__value__` at runtime.
-    Stmt s; s.kind = StmtKind::Assign; s.line = line; s.name = aliasName;
+    // The expression and generic parameter declarations remain attached to
+    // the synthetic assignment AST below. Current runtime lowering still
+    // builds a minimal TypeAliasType value (its lazy __value__ and full
+    // __type_params__ behavior are explicitly incomplete), but the parser
+    // no longer loses the source syntax by consuming it and throwing it
+    // away.
+    Stmt s; s.kind = StmtKind::Assign; s.line = line; s.col = col; s.name = aliasName;
+    s.typeParams = std::move(typeParams);
+    s.typeAliasExpressionSource = std::move(aliasValueSource);
     auto call = std::make_unique<Expr>();
     call->kind = ExprKind::Call; call->line = line;
     auto callee = std::make_unique<Expr>();
@@ -1759,21 +1832,90 @@ Stmt Parser::parseTypeAliasStmt() {
 }
 
 // See the doc comment on the declaration (parser.hpp).
-void Parser::skipGenericTypeParamList() {
-    if (!check(TokenType::LBracket)) return;
-    int depth = 0;
-    do {
-        if (check(TokenType::LBracket)) depth++;
-        else if (check(TokenType::RBracket)) depth--;
-        advance();
-    } while (depth > 0 && !check(TokenType::EndOfFile));
+std::vector<TypeParam> Parser::parseGenericTypeParamList() {
+    std::vector<TypeParam> params;
+    if (!match(TokenType::LBracket)) return params;
+
+    auto sourceFrom = [&](std::size_t begin) {
+        std::string text;
+        for (std::size_t i = begin; i < pos_ && i < toks_.size(); ++i) {
+            if (toks_[i].type == TokenType::Newline || toks_[i].type == TokenType::EndOfFile) continue;
+            if (!text.empty()) text.push_back(' ');
+            text += toks_[i].text;
+        }
+        return text;
+    };
+
+    std::unordered_set<std::string> names;
+    bool sawDefault = false;
+    if (check(TokenType::RBracket)) {
+        diags_.error(peek().line, peek().col, "type parameter list cannot be empty");
+    }
+
+    while (!check(TokenType::RBracket) && !check(TokenType::EndOfFile) && !check(TokenType::Newline)) {
+        TypeParam param;
+        param.line = peek().line;
+        if (match(TokenType::DoubleStar)) {
+            param.kind = TypeParamKind::ParamSpec;
+        } else if (match(TokenType::Star)) {
+            param.kind = TypeParamKind::TypeVarTuple;
+        }
+
+        if (!check(TokenType::Name)) {
+            Token const& bad = peek();
+            diags_.error(bad.line, bad.col, "expected a type parameter name");
+            if (!check(TokenType::Comma) && !check(TokenType::RBracket) && !check(TokenType::EndOfFile)) advance();
+        } else {
+            param.name = advance().text;
+        }
+
+        if (match(TokenType::Colon)) {
+            if (param.kind != TypeParamKind::TypeVar) {
+                diags_.error(param.line, 1, param.kind == TypeParamKind::TypeVarTuple
+                    ? "cannot use bound with TypeVarTuple" : "cannot use bound with ParamSpec");
+            }
+            param.boundSource = parseTypeHintText("a TypeVar bound");
+        }
+
+        if (match(TokenType::Assign)) {
+            std::size_t const defaultBegin = pos_;
+            if (param.kind == TypeParamKind::TypeVarTuple) {
+                if (check(TokenType::Comma) || check(TokenType::RBracket) || check(TokenType::EndOfFile)) {
+                    diags_.error(peek().line, peek().col, "expected a default expression for TypeVarTuple");
+                } else {
+                    (void)parseStarOrExpr();
+                    rejectSuspensionInTypeTokens(defaultBegin, pos_, "a TypeVarTuple default");
+                    param.defaultSource = sourceFrom(defaultBegin);
+                }
+            } else {
+                char const* kindName = param.kind == TypeParamKind::ParamSpec ? "ParamSpec" : "TypeVar";
+                param.defaultSource = parseTypeHintText(std::format("a {} default", kindName));
+            }
+        }
+
+        if (!param.name.empty() && !names.insert(param.name).second) {
+            diags_.error(param.line, 1, std::format("duplicate type parameter '{}'", param.name));
+        }
+        bool const hasDefault = !param.defaultSource.empty();
+        if (sawDefault && !hasDefault && !param.name.empty()) {
+            diags_.error(param.line, 1, std::format(
+                "non-default type parameter '{}' follows default type parameter", param.name));
+        }
+        sawDefault = sawDefault || hasDefault;
+        if (!param.name.empty()) params.push_back(std::move(param));
+
+        if (!match(TokenType::Comma)) break;
+        if (check(TokenType::RBracket)) break; // trailing comma
+    }
+    expect(TokenType::RBracket, "']'");
+    return params;
 }
 
 Stmt Parser::parseDefStmt() {
-    Stmt s; s.kind = StmtKind::FunctionDef; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::FunctionDef; s.line = peek().line; s.col = peek().col;
     advance(); // 'def'
     s.name = expect(TokenType::Name, "function name").text;
-    skipGenericTypeParamList(); // PEP 695 `def f[T, U](...)` - parsed and discarded, see its doc comment
+    s.typeParams = parseGenericTypeParamList();
     expect(TokenType::LParen, "'('");
     bool afterStar = false; // true once a bare `*` or a `*args` collector has been seen
     if (!check(TokenType::RParen)) {
@@ -1800,7 +1942,7 @@ Stmt Parser::parseDefStmt() {
                 Param p;
                 p.line = peek().line;
                 p.name = expect(TokenType::Name, "parameter name").text;
-                if (match(TokenType::Colon)) parseTypeHintText();
+                if (match(TokenType::Colon)) p.annotationSource = parseTypeHintText();
                 if (match(TokenType::Assign)) p.defaultValue = parseExpr();
                 p.kwOnly = afterStar;
                 s.params.push_back(std::move(p));
@@ -1810,14 +1952,14 @@ Stmt Parser::parseDefStmt() {
         }
     }
     expect(TokenType::RParen, "')'");
-    if (match(TokenType::Arrow)) parseTypeHintText();
+    if (match(TokenType::Arrow)) s.returnAnnotationSource = parseTypeHintText();
     expect(TokenType::Colon, "':'");
     s.thenBody = parseSuite();
     return s;
 }
 
 Stmt Parser::parseReturnStmt() {
-    Stmt s; s.kind = StmtKind::Return; s.line = peek().line;
+    Stmt s; s.kind = StmtKind::Return; s.line = peek().line; s.col = peek().col;
     advance(); // 'return'
     if (!check(TokenType::Newline) && !check(TokenType::EndOfFile)) {
         s.value = parseExprOrTuple();
@@ -2166,6 +2308,7 @@ ExprPtr Parser::parsePower() {
     if (sawAwait) {
         auto call = std::make_unique<Expr>();
         call->kind = ExprKind::Call; call->line = awaitLine; call->col = awaitCol;
+        call->isAwaitExpression = true;
         auto callee = std::make_unique<Expr>();
         callee->kind = ExprKind::Name; callee->strVal = "__awaitVal"; callee->line = awaitLine; callee->col = awaitCol;
         call->lhs = std::move(callee);
@@ -2268,57 +2411,82 @@ ExprPtr Parser::parsePostfix() {
             auto sub = std::make_unique<Expr>();
             sub->kind = ExprKind::Subscript;
             sub->line = e->line; sub->col = e->col;
-            ExprPtr start, stop, step;
-            bool isSlice = false;
-            if (!check(TokenType::Colon) && !check(TokenType::RBracket)) start = parseExpr();
-            if (match(TokenType::Colon)) {
-                isSlice = true;
-                if (!check(TokenType::Colon) && !check(TokenType::RBracket)) stop = parseExpr();
-                if (match(TokenType::Colon)) {
-                    if (!check(TokenType::RBracket)) step = parseExpr();
+            auto makeSlice = [&](ExprPtr lower) {
+                auto slice = std::make_unique<Expr>();
+                slice->kind = ExprKind::Slice;
+                slice->line = lower ? lower->line : peek().line;
+                slice->col = lower ? lower->col : peek().col;
+                slice->sliceStart = std::move(lower);
+                if (!check(TokenType::Colon) && !check(TokenType::RBracket))
+                    slice->sliceStop = parseExpr();
+                if (match(TokenType::Colon) && !check(TokenType::RBracket))
+                    slice->sliceStep = parseExpr();
+                return slice;
+            };
+            auto parseSliceItem = [&]() -> ExprPtr {
+                if (match(TokenType::Colon)) return makeSlice(nullptr);
+                ExprPtr item;
+                if (check(TokenType::Star) || check(TokenType::DoubleStar)) {
+                    item = parseStarOrExpr();
+                    if (item->op == "**") {
+                        diags_.error(item->line, item->col,
+                                     "double-starred expression is not allowed in a subscript");
+                    }
+                } else if (check(TokenType::Comma) || check(TokenType::RBracket)) {
+                    Token const& bad = peek();
+                    diags_.error(bad.line, bad.col, "expected a subscript index or slice");
+                    item = std::make_unique<Expr>();
+                    item->kind = ExprKind::NoneLit;
+                    item->line = bad.line; item->col = bad.col;
+                } else {
+                    item = parseExpr();
                 }
-            } else if (check(TokenType::Comma)) {
-                // Multi-element subscript (`obj[a, b, c]`, optionally with
-                // a trailing comma) - real CPython desugars the whole
-                // comma-separated index list into a single plain tuple
-                // argument to `__getitem__`/`__setitem__`/`__delitem__`
-                // (`obj[a, b]` really is exactly `obj[(a, b)]`), used for
-                // real multi-dimensional-array indexing (e.g. numpy-style
-                // `arr[i, j]`) and, just as commonly in ordinary code
-                // this engine must transpile, multi-argument generic
-                // subscripts like `typing.Dict[str, int]`/`Callable[[int,
-                // str], bool]`/`Literal["r", "w"]` wherever they appear
-                // OUTSIDE annotation position (inside an annotation, this
-                // is moot - the whole thing is erased as raw tokens by
-                // `parseTypeHintText` and never even reaches here).
-                // Deliberate, narrow limitation: a `:`-slice component
-                // mixed into a multi-element subscript (`arr[1:2, 3]`) is
-                // not supported (each element here is a plain expression,
-                // not a slice) - a rare shape even in real numpy code, and
-                // completely orthogonal to every use case this fix exists
-                // for.
+                if (match(TokenType::Colon)) {
+                    if (item->kind == ExprKind::Starred) {
+                        diags_.error(item->line, item->col,
+                                     "starred expression cannot be used as a slice bound");
+                    }
+                    return makeSlice(std::move(item));
+                }
+                return item;
+            };
+
+            ExprPtr first;
+            if (check(TokenType::RBracket)) {
+                Token const& bad = peek();
+                diags_.error(bad.line, bad.col, "empty subscript is not allowed");
+            } else {
+                first = parseSliceItem();
+            }
+            bool makeTupleIndex = check(TokenType::Comma) ||
+                (first && first->kind == ExprKind::Starred);
+            if (makeTupleIndex) {
+                // `slices` produces a tuple for comma-separated indices and
+                // also for a lone starred index (`obj[*indices]`). Each item
+                // may be a normal expression, a starred expression, or a
+                // colon slice. Slice items are represented by ExprKind::Slice
+                // so a custom __getitem__ receives the real slice value.
                 std::vector<ExprPtr> elems;
-                elems.push_back(std::move(start));
+                if (first) elems.push_back(std::move(first));
                 while (match(TokenType::Comma)) {
                     if (check(TokenType::RBracket)) break;
-                    elems.push_back(parseExpr());
+                    elems.push_back(parseSliceItem());
                 }
                 auto tup = std::make_unique<Expr>();
                 tup->kind = ExprKind::TupleLit;
                 tup->line = sub->line; tup->col = sub->col;
                 tup->elements = std::move(elems);
-                start = std::move(tup);
+                sub->rhs = std::move(tup);
+            } else if (first && first->kind == ExprKind::Slice) {
+                sub->isSlice = true;
+                sub->sliceStart = std::move(first->sliceStart);
+                sub->sliceStop = std::move(first->sliceStop);
+                sub->sliceStep = std::move(first->sliceStep);
+            } else {
+                sub->rhs = std::move(first);
             }
             expect(TokenType::RBracket, "']'");
             sub->lhs = std::move(e);
-            if (isSlice) {
-                sub->isSlice = true;
-                sub->sliceStart = std::move(start);
-                sub->sliceStop = std::move(stop);
-                sub->sliceStep = std::move(step);
-            } else {
-                sub->rhs = std::move(start);
-            }
             e = std::move(sub);
         } else if (check(TokenType::Dot)) {
             advance();
@@ -2495,9 +2663,9 @@ ExprPtr Parser::parseParenExpr() {
         if (first->kind == ExprKind::Starred && first->op == "**") {
             diags_.error(first->line, first->col, "double-starred unpacking is only valid as the result of a dictionary comprehension");
         }
-        // Parenthesized generator expression: `(x for x in it ...)`. Eagerly
-        // materialized as a `list` under the hood (see ast.hpp's note on
-        // `isGenExp`) - a disclosed narrowing vs. true lazy generators.
+        // Parenthesized generator expression: `(x for x in it ...)`. It
+        // shares the comprehension AST shape, with `isGenExp` selecting the
+        // separate lazy-generator code-generation path.
         auto e = std::make_unique<Expr>();
         e->kind = ExprKind::ListComp; e->isGenExp = true; e->line = l; e->col = c;
         e->compElement = std::move(first);
@@ -2532,42 +2700,59 @@ ExprPtr Parser::parseParenExpr() {
 // Real Python allows any run of adjacent string-literal tokens (no
 // operator between them - whitespace, or even a line break as long as
 // it's inside brackets/parens where NEWLINE is already suppressed, see
-// the lexer's own implicit-line-joining) to implicitly concatenate into
-// ONE string value at PARSE time (not runtime `+`): `"a" "b"` is exactly
-// the same single two-character string literal as `"ab"`. This is a very
-// common real-world pattern for wrapping a long string literal across
-// multiple source lines inside parens (seen throughout the real CPython
-// stdlib, e.g. `raise TypeError("long message "\n "continued")`), and
-// also works mixing plain strings with f-strings (`f"a{x}" "b"` makes
-// ONE f-string whose parts are the concatenation of both pieces' parts)
-// - only `bytes` literals are restricted to concatenating with other
-// `bytes` literals (mixing `str`/f-string with `bytes` is a SyntaxError
-// in real Python, matched here too, including triple-quoted strings
-// transparently mixed into the same run since quote style is irrelevant
-// once tokenized).
+// Adjacent literal tokens concatenate during parsing, not as runtime `+`.
+// Ordinary str and f-string tokens may mix; bytes only concatenate with
+// bytes; Python 3.14+ t-strings concatenate only with other t-strings and
+// produce one TemplateStr value.
 ExprPtr Parser::parseConcatenatedString() {
     std::vector<Token> pieces;
-    while (check(TokenType::Str) || check(TokenType::BytesStr) || check(TokenType::FString)) {
+    while (check(TokenType::Str) || check(TokenType::BytesStr) ||
+           check(TokenType::FString) || check(TokenType::TString)) {
         pieces.push_back(peek());
         advance();
     }
-    bool anyBytes = false, anyOther = false;
+    bool anyBytes = false, anyTString = false, anyNonTString = false;
     for (auto const& p : pieces) {
-        if (p.type == TokenType::BytesStr) anyBytes = true; else anyOther = true;
+        anyBytes |= p.type == TokenType::BytesStr;
+        anyTString |= p.type == TokenType::TString;
+        anyNonTString |= p.type != TokenType::TString;
     }
-    if (anyBytes && anyOther) {
+    if (anyTString) {
+        if (anyNonTString) {
+            diags_.error(pieces.front().line, pieces.front().col,
+                         "cannot mix t-string literals with string or bytes literals");
+        }
+        auto result = std::make_unique<Expr>();
+        result->kind = ExprKind::FString;
+        result->isTemplateString = true;
+        result->line = pieces.front().line; result->col = pieces.front().col;
+        for (auto const& p : pieces) {
+            if (p.type == TokenType::TString) {
+                appendFStringParts(p, result.get());
+            } else if (p.type == TokenType::Str && !p.strValue.empty()) {
+                // Kept only to continue diagnostics after a mixed-literal
+                // error; code generation is never reached when errors exist.
+                FStringPart part; part.literal = p.strValue;
+                part.line = p.line; part.col = p.col;
+                result->fstringParts.push_back(std::move(part));
+            }
+        }
+        return result;
+    }
+
+    bool anyOtherThanBytes = false;
+    for (auto const& p : pieces) anyOtherThanBytes |= p.type != TokenType::BytesStr;
+    if (anyBytes && anyOtherThanBytes) {
         diags_.error(pieces.front().line, pieces.front().col, "cannot mix bytes and nonbytes literals");
-        // Keep going with a best-effort single-string result so the rest
-        // of this statement can still be parsed/diagnosed too, rather
-        // than aborting entirely on this one error.
     }
     if (anyBytes) {
         auto e = std::make_unique<Expr>();
         e->kind = ExprKind::BytesLit;
         e->line = pieces.front().line; e->col = pieces.front().col;
-        for (auto const& p : pieces) e->strVal += p.strValue;
+        for (auto const& p : pieces) if (p.type == TokenType::BytesStr) e->strVal += p.strValue;
         return e;
     }
+
     bool anyFString = false;
     for (auto const& p : pieces) if (p.type == TokenType::FString) anyFString = true;
     if (!anyFString) {
@@ -2577,20 +2762,14 @@ ExprPtr Parser::parseConcatenatedString() {
         for (auto const& p : pieces) e->strVal += p.strValue;
         return e;
     }
-    // At least one piece is an f-string: the whole concatenated run
-    // becomes one FString expr, whose parts are each piece's parts in
-    // order (a plain Str piece contributes a single literal part with
-    // its already-decoded text).
     auto result = std::make_unique<Expr>();
     result->kind = ExprKind::FString;
     result->line = pieces.front().line; result->col = pieces.front().col;
     for (auto const& p : pieces) {
         if (p.type == TokenType::FString) {
             appendFStringParts(p, result.get());
-        } else if (!p.strValue.empty()) {
-            FStringPart part;
-            part.isExpr = false;
-            part.literal = p.strValue;
+        } else if (p.type == TokenType::Str && !p.strValue.empty()) {
+            FStringPart part; part.literal = p.strValue;
             part.line = p.line; part.col = p.col;
             result->fstringParts.push_back(std::move(part));
         }
@@ -2614,156 +2793,352 @@ ExprPtr Parser::parseFString(Token const& tok) {
 // decodes to onto `result->fstringParts` (which may already be
 // non-empty, when called for the second/third/... piece of such a run).
 void Parser::appendFStringParts(Token const& tok, Expr* result) {
+    bool const isTemplate = tok.type == TokenType::TString;
     std::string const& raw = tok.strValue;
+    std::string const label = isTemplate ? "t-string" : "f-string";
     std::string literalBuf;
     std::size_t i = 0;
 
     auto flushLiteral = [&]() {
         if (!literalBuf.empty()) {
             FStringPart part;
-            part.isExpr = false;
-            part.literal = literalBuf;
+            part.literal = std::move(literalBuf);
             result->fstringParts.push_back(std::move(part));
             literalBuf.clear();
         }
+    };
+    auto hexValue = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    auto appendCodepoint = [&](unsigned long cp) {
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+            diags_.error(tok.line, tok.col, "invalid Unicode code point in string escape");
+            return;
+        }
+        if (cp <= 0x7f) literalBuf += static_cast<char>(cp);
+        else if (cp <= 0x7ff) {
+            literalBuf += static_cast<char>(0xc0 | (cp >> 6));
+            literalBuf += static_cast<char>(0x80 | (cp & 0x3f));
+        } else if (cp <= 0xffff) {
+            literalBuf += static_cast<char>(0xe0 | (cp >> 12));
+            literalBuf += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+            literalBuf += static_cast<char>(0x80 | (cp & 0x3f));
+        } else {
+            literalBuf += static_cast<char>(0xf0 | (cp >> 18));
+            literalBuf += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
+            literalBuf += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
+            literalBuf += static_cast<char>(0x80 | (cp & 0x3f));
+        }
+    };
+    auto stripComments = [](std::string const& text) {
+        std::string out;
+        char quote = 0;
+        bool triple = false;
+        for (std::size_t k = 0; k < text.size(); ++k) {
+            char c = text[k];
+            if (quote) {
+                out += c;
+                if (c == '\\' && k + 1 < text.size()) {
+                    out += text[++k];
+                    continue;
+                }
+                if (c == quote) {
+                    if (!triple) quote = 0;
+                    else if (k + 2 < text.size() && text[k + 1] == quote && text[k + 2] == quote) {
+                        out += text[++k];
+                        out += text[++k];
+                        quote = 0;
+                        triple = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                triple = k + 2 < text.size() && text[k + 1] == c && text[k + 2] == c;
+                out += c;
+                if (triple) { out += text[++k]; out += text[++k]; }
+                continue;
+            }
+            if (c == '#') {
+                while (k < text.size() && text[k] != '\n') ++k;
+                if (k < text.size()) out += '\n';
+                continue;
+            }
+            out += c;
+        }
+        return out;
+    };
+    auto findTopLevel = [](std::string const& text, char wanted) -> std::size_t {
+        int depth = 0;
+        char quote = 0;
+        bool triple = false;
+        for (std::size_t k = 0; k < text.size(); ++k) {
+            char c = text[k];
+            if (quote) {
+                if (c == '\\') { if (k + 1 < text.size()) ++k; continue; }
+                if (c == quote) {
+                    if (!triple) quote = 0;
+                    else if (k + 2 < text.size() && text[k + 1] == quote && text[k + 2] == quote) {
+                        k += 2; quote = 0; triple = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '#') {
+                std::size_t const lineEnd = text.find('\n', k);
+                if (lineEnd == std::string::npos) break;
+                k = lineEnd;
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                quote = c;
+                triple = k + 2 < text.size() && text[k + 1] == c && text[k + 2] == c;
+                if (triple) k += 2;
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') { ++depth; continue; }
+            if (c == ')' || c == ']' || c == '}') { if (depth > 0) --depth; continue; }
+            if (depth == 0 && c == wanted) return k;
+        }
+        return std::string::npos;
     };
 
     while (i < raw.size()) {
         char c = raw[i];
         if (c == '\\' && i + 1 < raw.size()) {
             if (tok.isRawString) {
-                // Raw f-string (rf"..."/fr"..."): keep the backslash and
-                // the following character verbatim, same as a plain raw
-                // string - only {{ / }} / {expr} get special treatment.
+                // Raw f/t strings keep backslashes in literal text. The lexer
+                // still consumes an escaped quote so it cannot end the token.
                 literalBuf += c;
                 literalBuf += raw[i + 1];
                 i += 2;
                 continue;
             }
             char esc = raw[i + 1];
-            switch (esc) {
-                case 'n': literalBuf += '\n'; break;
-                case 't': literalBuf += '\t'; break;
-                case '\'': literalBuf += '\''; break;
-                case '"': literalBuf += '"'; break;
-                case '\\': literalBuf += '\\'; break;
-                default: literalBuf += esc; break;
-            }
-            i += 2;
-            continue;
-        }
-        if (c == '{' && i + 1 < raw.size() && raw[i + 1] == '{') { literalBuf += '{'; i += 2; continue; }
-        if (c == '}' && i + 1 < raw.size() && raw[i + 1] == '}') { literalBuf += '}'; i += 2; continue; }
-
-        if (c == '{') {
-            flushLiteral();
-            std::size_t start = i + 1;
-            std::size_t j = start;
-            int depth = 0;
-            char inStr = 0;
-            while (j < raw.size()) {
-                char cj = raw[j];
-                if (inStr) {
-                    if (cj == '\\') { j += 2; continue; }
-                    if (cj == inStr) inStr = 0;
-                    j++;
-                    continue;
-                }
-                if (cj == '\'' || cj == '"') { inStr = cj; j++; continue; }
-                if (cj == '(' || cj == '[' || cj == '{') { depth++; j++; continue; }
-                if (cj == ')' || cj == ']') { depth--; j++; continue; }
-                if (cj == '}') { if (depth == 0) break; depth--; j++; continue; }
-                j++;
-            }
-            if (j >= raw.size()) {
-                diags_.error(tok.line, tok.col, "f-string: unmatched '{'");
-                break;
-            }
-            std::string inner = raw.substr(start, j - start);
-            i = j + 1;
-
-            std::string exprText = inner;
-            std::string formatSpec;
-            {
-                int d = 0; char is2 = 0;
-                for (std::size_t k = 0; k < inner.size(); ++k) {
-                    char ck = inner[k];
-                    if (is2) { if (ck == '\\') { k++; continue; } if (ck == is2) is2 = 0; continue; }
-                    if (ck == '\'' || ck == '"') { is2 = ck; continue; }
-                    if (ck == '(' || ck == '[' || ck == '{') { d++; continue; }
-                    if (ck == ')' || ck == ']' || ck == '}') { d--; continue; }
-                    if (ck == ':' && d == 0) { exprText = inner.substr(0, k); formatSpec = inner.substr(k + 1); break; }
-                }
-            }
-            char conv = 0;
-            std::size_t elen = exprText.size();
-            if (elen >= 2 && exprText[elen - 2] == '!' &&
-                (exprText[elen - 1] == 's' || exprText[elen - 1] == 'r' || exprText[elen - 1] == 'a')) {
-                conv = exprText[elen - 1];
-                exprText = exprText.substr(0, elen - 2);
-            }
-            // Self-documenting debug specifier (PEP 501 / Python 3.8+):
-            // `f"{expr=}"` prints the exact source text up to and including
-            // the '=', verbatim (whitespace and all), followed by the
-            // value - defaulting to repr() formatting unless an explicit
-            // `!conv` or `:format_spec` says otherwise. Grammar order is
-            // `expr ["="] ["!" conv] [":" spec]`, so by this point any
-            // `!conv` suffix has already been stripped above and a bare
-            // trailing '=' here is unambiguously the debug marker (not
-            // `==`/`!=`/`<=`/`>=`/`:=`, since those were excluded by
-            // requiring the preceding character not be one of `=!<>:`).
-            // CPython preserves ALL whitespace surrounding the debug '='
-            // verbatim in the output - both before it (`{x = }` -> "x = 5")
-            // and any trailing whitespace after it up to '!conv'/':spec'/'}'
-            // (`{x =  !r}` -> "x =  'val'"). So find the last *non*-whitespace
-            // character to locate the marker, but keep all whitespace intact
-            // in debugText.
-            bool isDebug = false;
-            std::string debugText;
-            {
-                std::size_t lastNonWs = exprText.size();
-                while (lastNonWs > 0 && std::isspace(static_cast<unsigned char>(exprText[lastNonWs - 1]))) lastNonWs--;
-                if (lastNonWs > 0 && exprText[lastNonWs - 1] == '=') {
-                    char prev = lastNonWs >= 2 ? exprText[lastNonWs - 2] : '\0';
-                    if (prev != '=' && prev != '!' && prev != '<' && prev != '>' && prev != ':') {
-                        isDebug = true;
-                        debugText = exprText; // full text incl. the '=' and any surrounding whitespace, verbatim
-                        exprText = exprText.substr(0, lastNonWs - 1); // drop the '=' itself for parsing
-                    }
-                }
-            }
-            while (!exprText.empty() && std::isspace(static_cast<unsigned char>(exprText.front()))) exprText.erase(exprText.begin());
-            while (!exprText.empty() && std::isspace(static_cast<unsigned char>(exprText.back()))) exprText.pop_back();
-
-            if (exprText.empty()) {
-                diags_.error(tok.line, tok.col, "f-string: empty expression in '{}'");
+            // A backslash does not quote an f/t-string brace. Keep it in the
+            // literal and let the next scan step process the brace normally.
+            if (esc == '{' || esc == '}') {
+                literalBuf += '\\';
+                ++i;
                 continue;
             }
-            if (isDebug && conv == 0 && formatSpec.empty()) conv = 'r';
-
-            DiagnosticEngine subDiags("<f-string>", exprText);
-            Lexer subLexer(exprText, subDiags);
-            auto subToks = subLexer.tokenize();
-            Parser subParser(std::move(subToks), subDiags);
-            ExprPtr subExpr = subParser.parseExpr();
-            if (subDiags.hasErrors()) {
-                diags_.error(tok.line, tok.col, std::format("f-string: invalid expression '{}'", exprText));
+            if (esc == '\n') { i += 2; continue; } // explicit line continuation
+            switch (esc) {
+                case 'a': literalBuf += '\a'; i += 2; continue;
+                case 'b': literalBuf += '\b'; i += 2; continue;
+                case 'f': literalBuf += '\f'; i += 2; continue;
+                case 'n': literalBuf += '\n'; i += 2; continue;
+                case 'r': literalBuf += '\r'; i += 2; continue;
+                case 't': literalBuf += '\t'; i += 2; continue;
+                case 'v': literalBuf += '\v'; i += 2; continue;
+                case '\\': literalBuf += '\\'; i += 2; continue;
+                case '\'': literalBuf += '\''; i += 2; continue;
+                case '"': literalBuf += '"'; i += 2; continue;
+                case '0': case '1': case '2': case '3': case '4':
+                case '5': case '6': case '7': {
+                    unsigned int value = 0;
+                    std::size_t end = i + 1;
+                    for (int count = 0; count < 3 && end < raw.size() && raw[end] >= '0' && raw[end] <= '7'; ++count, ++end)
+                        value = value * 8 + static_cast<unsigned int>(raw[end] - '0');
+                    appendCodepoint(value);
+                    i = end;
+                    continue;
+                }
+                case 'x': case 'u': case 'U': {
+                    std::size_t digits = esc == 'x' ? 2 : esc == 'u' ? 4 : 8;
+                    unsigned long value = 0;
+                    bool valid = i + 2 + digits <= raw.size();
+                    for (std::size_t n = 0; valid && n < digits; ++n) {
+                        int h = hexValue(raw[i + 2 + n]);
+                        if (h < 0) valid = false;
+                        else value = value * 16 + static_cast<unsigned long>(h);
+                    }
+                    if (!valid) {
+                        diags_.error(tok.line, tok.col, std::format("invalid \\{} escape in {} literal", esc, label));
+                        literalBuf += '\\'; literalBuf += esc;
+                        i += 2;
+                    } else {
+                        appendCodepoint(value);
+                        i += 2 + digits;
+                    }
+                    continue;
+                }
+                case 'N': {
+                    // Unicode-name lookup requires CPython's Unicode database;
+                    // fail explicitly rather than silently dropping the slash.
+                    if (i + 2 < raw.size() && raw[i + 2] == '{') {
+                        std::size_t close = raw.find('}', i + 3);
+                        if (close != std::string::npos) i = close + 1;
+                        else i += 2;
+                        diags_.error(tok.line, tok.col, "named Unicode escapes in formatted strings are not supported yet");
+                        continue;
+                    }
+                    literalBuf += '\\'; literalBuf += esc; i += 2; continue;
+                }
+                default:
+                    // Python preserves unrecognized escapes (and may issue a
+                    // warning); retaining both bytes is safer than truncating
+                    // the source escape into a different value.
+                    literalBuf += '\\'; literalBuf += esc; i += 2; continue;
             }
-
-            FStringPart part;
-            part.isExpr = true;
-            part.expr = std::move(subExpr);
-            part.conv = conv;
-            part.formatSpec = formatSpec;
-            part.isDebug = isDebug;
-            part.debugText = debugText;
-            part.line = tok.line; part.col = tok.col;
-            result->fstringParts.push_back(std::move(part));
+        }
+        if (c == '{' && i + 1 < raw.size() && raw[i + 1] == '{') {
+            literalBuf += '{'; i += 2; continue;
+        }
+        if (c == '}' && i + 1 < raw.size() && raw[i + 1] == '}') {
+            literalBuf += '}'; i += 2; continue;
+        }
+        if (c == '}') {
+            diags_.error(tok.line, tok.col, label + ": single '}' is not allowed");
+            ++i;
+            continue;
+        }
+        if (c != '{') {
+            literalBuf += c;
+            ++i;
             continue;
         }
 
-        literalBuf += c;
-        i++;
+        flushLiteral();
+        std::size_t const start = i + 1;
+        std::size_t j = start;
+        int depth = 0;
+        char inString = 0;
+        bool tripleString = false;
+        while (j < raw.size()) {
+            char cj = raw[j];
+            if (inString) {
+                if (cj == '\\') { j += std::min<std::size_t>(2, raw.size() - j); continue; }
+                if (cj == inString) {
+                    if (!tripleString) { inString = 0; ++j; continue; }
+                    if (j + 2 < raw.size() && raw[j + 1] == inString && raw[j + 2] == inString) {
+                        j += 3; inString = 0; tripleString = false; continue;
+                    }
+                }
+                ++j;
+                continue;
+            }
+            if (cj == '#') {
+                while (j < raw.size() && raw[j] != '\n') ++j;
+                continue;
+            }
+            if (cj == '\'' || cj == '"') {
+                inString = cj;
+                tripleString = j + 2 < raw.size() && raw[j + 1] == cj && raw[j + 2] == cj;
+                j += tripleString ? 3 : 1;
+                continue;
+            }
+            if (cj == '(' || cj == '[' || cj == '{') { ++depth; ++j; continue; }
+            if (cj == ')' || cj == ']') { if (depth > 0) --depth; ++j; continue; }
+            if (cj == '}') {
+                if (depth == 0) break;
+                --depth; ++j; continue;
+            }
+            ++j;
+        }
+        if (j >= raw.size()) {
+            diags_.error(tok.line, tok.col, label + ": unmatched '{'");
+            break;
+        }
+        // CPython's Interpolation.expression and debug literal text omit
+        // comments from replacement fields while preserving their newline;
+        // strip them before finding debug/conversion/format delimiters too.
+        std::string inner = stripComments(raw.substr(start, j - start));
+        i = j + 1;
+
+        std::size_t colon = findTopLevel(inner, ':');
+        bool hasFormatSpec = colon != std::string::npos;
+        std::string fieldHead = hasFormatSpec ? inner.substr(0, colon) : inner;
+        std::string formatSpec = hasFormatSpec ? inner.substr(colon + 1) : std::string();
+        std::size_t firstFieldChar = fieldHead.find_first_not_of(" \t\r\n");
+        if (firstFieldChar == std::string::npos || fieldHead[firstFieldChar] == '=' || fieldHead[firstFieldChar] == '!') {
+            char marker = firstFieldChar == std::string::npos ? (hasFormatSpec ? ':' : '}') : fieldHead[firstFieldChar];
+            diags_.error(tok.line, tok.col, std::format("{}: valid expression required before '{}'", label, marker));
+            continue;
+        }
+        char conv = 0;
+        std::size_t bang = findTopLevel(fieldHead, '!');
+        std::string expressionSource = fieldHead;
+        if (bang != std::string::npos && !(bang + 1 < fieldHead.size() && fieldHead[bang + 1] == '=')) {
+            std::string conversionText = fieldHead.substr(bang + 1);
+            expressionSource = fieldHead.substr(0, bang);
+            if (conversionText.empty()) {
+                diags_.error(tok.line, tok.col, label + ": missing conversion character");
+            } else if (conversionText.size() != 1 ||
+                       (conversionText[0] != 's' && conversionText[0] != 'r' && conversionText[0] != 'a')) {
+                diags_.error(tok.line, tok.col, std::format("{}: invalid conversion character '{}': expected 's', 'r', or 'a'", label, conversionText[0]));
+            } else {
+                conv = conversionText[0];
+            }
+        }
+
+        bool isDebug = false;
+        std::string debugText;
+        std::size_t lastNonWs = expressionSource.size();
+        while (lastNonWs > 0 && std::isspace(static_cast<unsigned char>(expressionSource[lastNonWs - 1]))) --lastNonWs;
+        if (lastNonWs > 0 && expressionSource[lastNonWs - 1] == '=') {
+            char prev = lastNonWs >= 2 ? expressionSource[lastNonWs - 2] : '\0';
+            if (prev != '=' && prev != '!' && prev != '<' && prev != '>' && prev != ':') {
+                isDebug = true;
+                debugText = expressionSource;
+                expressionSource.resize(lastNonWs - 1);
+            }
+        }
+        std::size_t exprStart = expressionSource.find_first_not_of(" \t\r\n");
+        std::size_t exprEnd = expressionSource.find_last_not_of(" \t\r\n");
+        std::string exprToParse = exprStart == std::string::npos
+            ? std::string()
+            : expressionSource.substr(exprStart, exprEnd - exprStart + 1);
+        if (exprToParse.empty()) {
+            diags_.error(tok.line, tok.col, label + ": valid expression required before '}'");
+            continue;
+        }
+
+        DiagnosticEngine subDiags("<" + label + ">", exprToParse);
+        Lexer subLexer(exprToParse, subDiags);
+        auto subToks = subLexer.tokenize();
+        bool const unparenthesizedLambda = !subToks.empty() && subToks.front().type == TokenType::KwLambda;
+        if (unparenthesizedLambda) {
+            diags_.error(tok.line, tok.col, label + ": lambda expressions are not allowed without parentheses");
+        }
+        Parser subParser(std::move(subToks), subDiags);
+        // Replacement fields use CPython's `annotated_rhs`, which includes
+        // `star_expressions` and therefore permits an unparenthesized tuple
+        // expression (for example `{left, right}`), unlike ordinary
+        // parseExpr() call sites.
+        ExprPtr subExpr = subParser.parseExprOrTuple();
+        bool const semicolonToken = subParser.check(TokenType::Newline) && subParser.peek().text == ";";
+        bool const trailingTokens = semicolonToken ||
+            (!subParser.check(TokenType::Newline) && !subParser.check(TokenType::EndOfFile));
+        if (!unparenthesizedLambda && (subDiags.hasErrors() || trailingTokens)) {
+            diags_.error(tok.line, tok.col, std::format("{}: invalid expression '{}'", label, exprToParse));
+        }
+
+        FStringPart part;
+        part.isExpr = true;
+        part.expr = std::move(subExpr);
+        part.conv = conv;
+        part.formatSpec = formatSpec;
+        part.expressionText = expressionSource;
+        part.isDebug = isDebug;
+        part.debugText = debugText;
+        part.line = tok.line; part.col = tok.col;
+        if (hasFormatSpec) {
+            Token formatTok = tok;
+            formatTok.type = TokenType::FString;
+            formatTok.strValue = formatSpec;
+            auto formatExpr = std::make_unique<Expr>();
+            formatExpr->kind = ExprKind::FString;
+            formatExpr->line = tok.line; formatExpr->col = tok.col;
+            appendFStringParts(formatTok, formatExpr.get());
+            part.formatExpr = std::move(formatExpr);
+        }
+        if (isDebug && conv == 0 && !hasFormatSpec) part.conv = 'r';
+        result->fstringParts.push_back(std::move(part));
     }
     flushLiteral();
 }
@@ -2790,7 +3165,7 @@ ExprPtr Parser::parseAtom() {
             e->kind = ExprKind::ComplexLit; e->floatVal = t.floatValue; e->line = t.line; e->col = t.col;
             return e;
         }
-        case TokenType::Str: case TokenType::BytesStr: case TokenType::FString:
+        case TokenType::Str: case TokenType::BytesStr: case TokenType::FString: case TokenType::TString:
             return parseConcatenatedString();
         case TokenType::KwTrue: case TokenType::KwFalse: {
             advance();
@@ -2798,13 +3173,13 @@ ExprPtr Parser::parseAtom() {
             e->kind = ExprKind::BoolLit; e->boolVal = (t.type == TokenType::KwTrue); e->line = t.line; e->col = t.col;
             return e;
         }
+        case TokenType::KwNone: {
+            advance();
+            auto e = std::make_unique<Expr>();
+            e->kind = ExprKind::NoneLit; e->line = t.line; e->col = t.col;
+            return e;
+        }
         case TokenType::Name: {
-            if (t.text == "None") {
-                advance();
-                auto e = std::make_unique<Expr>();
-                e->kind = ExprKind::NoneLit; e->line = t.line; e->col = t.col;
-                return e;
-            }
             advance();
             auto e = std::make_unique<Expr>();
             e->kind = ExprKind::Name; e->strVal = t.text; e->line = t.line; e->col = t.col;

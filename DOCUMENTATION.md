@@ -34,6 +34,7 @@ and which language/runtime behaviors have been verified.
    - 8.14 [`match` statement (structural pattern matching)](#814-match-statement-structural-pattern-matching)
    - 8.15 [Additional built-in types: `bytes`, `bytearray`, `frozenset`, `complex`](#815-additional-built-in-types-bytes-bytearray-frozenset-complex--tier-fully-implemented-and-tested)
    - 8.16 [`async def` / `await` (asyncio)](#816-async-def--await-asyncio--tier-real-concurrency-core-verified)
+   - 8.17 [Generators, async generators, and yield expressions](#817-generators-async-generators-and-yield-expressions)
 9. [Scope & honest limitations](#9-scope--honest-limitations)
 10. [Recently closed gaps (changelog of fixes)](#10-recently-closed-gaps-changelog-of-fixes)
 11. [Remaining gaps punch-list (ground truth, tracked by severity)](#11-remaining-gaps-punch-list-ground-truth-tracked-by-severity)
@@ -59,11 +60,13 @@ section 5 covers compiler discovery and target-specific requirements.
 Its distinctive value is the path from a familiar `.py` input to a
 reviewable C++ artifact and native deployment, without requiring a manual
 C++ rewrite or Cython-specific annotations for the implemented profile.
-Python-style dynamic values remain available through the runtime. Python
-integers stay boxed and arbitrary-precision; checked fast helpers preserve
-BigInt promotion, while proven `float`/`bool` paths and eligible function
-calls can use specialized C++ code. Use `--standalone` when you want the
-runtime embedded into one generated `.cpp` file.
+Python-style dynamic values remain available through the runtime. The
+general Python-integer path uses boxed `Val` values and preserves BigInt
+promotion. Restricted, guarded int64 specializations can use raw C++
+integers when analysis proves the shape and range checks preserve a generic
+fallback; proven `float`/`bool` paths and eligible function calls can also
+use specialized C++ code. Use `--standalone` when you want the runtime
+embedded into one generated `.cpp` file.
 
 ### When PyToCp-Piler is a good fit
 
@@ -101,13 +104,16 @@ treated as a correctness bug, not as supported behavior.
 
 ## 2. What it supports (summary)
 
-- **Literals & types**: Python `int` values use a boxed runtime
+- **Literals & types**: Python `int` values normally use a boxed runtime
   representation with int64-sized checked cases and transparent BigInt
-  promotion; they are not unboxed into fixed-width C++ locals. The BigInt
-  regression fixtures cover arithmetic, match patterns, enum values, byte
-  conversions, and exit-status handling. Proven `float`/`bool` values can
-  use native storage and eligible functions can receive specialized
-  overloads; other edge-case narrowings are documented by feature.
+  promotion. The ordinary integer overload remains boxed; restricted,
+  guarded int64 bodies can use raw locals only when proven safe, with
+  out-of-range inputs or overflow falling back to the generic `Val` path.
+  The BigInt regression fixtures cover arithmetic, match patterns, enum
+  values, byte conversions, and exit-status handling. Proven `float`/`bool`
+  values can use native storage and eligible functions can receive
+  specialized overloads; other edge-case narrowings are documented by
+  feature.
   Plus `list`, `tuple`, `dict`, `set`, `frozenset`, `bytes`, `bytearray`,
   and `complex` (section 8.15).
 - **Operators**: the implemented profile covers arithmetic (`+ - * / // % **`),
@@ -127,10 +133,10 @@ treated as a correctness bug, not as supported behavior.
   call-site `*`/`**` argument spreading, `lambda` (anonymous functions with
   defaults/`*args`/`**kwargs`/closures/recursion), and general first-class
   function values (storing/passing/returning/calling through any function
-  dynamically). **Generators** (`def` + `yield`/`yield from`) compile to
-  true lazy C++20 coroutines (not eager whole-body materialization) -
-  genuinely infinite generators work correctly, consumed one value at a
-  time via the ordinary iterator protocol - see section 10.
+  dynamically). **Generators** use true lazy C++20 coroutines; ordinary
+  `yield` expressions support broader expression positions and `.send(value)`,
+  and async generators support lazy `__anext__`/`asend` iteration. Remaining
+  protocol and placement narrowings are listed in section 8.17.
 - **Standard library shims**: a growing set of commonly-needed stdlib
   modules are implemented as native shims (not requiring CPython's actual
   stdlib source on disk) - `math` (a libm-backed shim with results checked
@@ -158,7 +164,9 @@ treated as a correctness bug, not as supported behavior.
   `TypeError` for unhashable keys, exactly like CPython.
 - **Comprehensions**: list/dict/set comprehensions and generator
   expressions, including multiple `for` clauses, multiple chained `if`
-  filters, nested-unpack `for` targets, and arbitrary nesting.
+  filters, nested-unpack `for` targets, arbitrary nesting, and isolated
+  list/dict/set-comprehension target scopes (with walruses still binding to
+  their containing function/module scope).
 - **Unpacking**: plain, nested, and starred tuple/list unpacking
   (`a, *b, c = [...]`), in assignment, `for`-loop targets, and
   comprehension `for`-clause targets, with full CPython-exact length
@@ -223,12 +231,22 @@ as latest stable; the 3.16 line was still prerelease. (December 2026 is in
 the future relative to this verification date, so re-check the release page
 when that date arrives.) The differential runner accepts
 `PYTHON=/path/to/python` so the reference parser/runtime can be selected
-explicitly. The latest full run against CPython 3.15.2 passed **99 of 99**
-example fixtures, with no failures or skips; the separate `sys.exit()`
-boundary suite also passed all 23 comparisons. The PEP 798/810 fixtures
-matched CPython 3.15.2, and
-`make test-python315-grammar PYTHON=/path/to/python3.15` checks PEP 810's
-compile-time restrictions. Pre-3.15 interpreters visibly skip fixtures named
+explicitly. The previous full `tests/run_tests.sh` attempt reached the tool
+timeout without a final tally, so there is no completed full-suite result.
+For the current comprehension-scope change, a focused batch of nine runtime
+fixtures passed byte-for-byte against pinned CPython 3.15.2, and
+`tests/run_python315_syntax_tests.sh` passed, including the new global/nonlocal
+shadowing cases. The focused assignment-order regression covers RHS-first
+stores, receiver/index/bound sequencing, chained and nested subscript/slice
+targets, parenthesized single slice targets, for/comprehension targets,
+target-local lambda defaults and async awaits, augmented
+attribute/subscript/name cases, and deletion order.
+`make test-python315-grammar PYTHON=/path/to/python3.15` passed its syntax and
+compile-time restriction checks plus **11/11** exact-output differentials;
+the Unicode/source-encoding helper tests also passed. The separate `sys.exit()`
+boundary suite passed all 23 comparisons, and native ctypes tests passed. The
+PEP 798/810 fixtures matched CPython 3.15.2, and the grammar target checks PEP
+810's compile-time restrictions. Pre-3.15 interpreters visibly skip fixtures named
 `python315_*`. The focused `examples/known_limitations/` directory
 demonstrates documented gaps and is intentionally excluded from the normal
 pass/fail loop. None of these results implies full CPython runtime or
@@ -243,11 +261,13 @@ constructs with examples.
 3. **Codegen** (`src/compiler/codegen.cpp`) — the core of the engine:
    - A whole-program type-inference pass (`inferAll`/`inferTypesFixedPoint`)
      determines which values can safely use native `float`/`bool` storage.
-     Python `int` values stay in `pyrt::Val` so they can promote to BigInt.
+     General Python `int` values use `pyrt::Val` so they can promote to BigInt.
    - Proven native `float`/`bool` expressions can be emitted as raw C++
-     `double`/`bool`, without value-tag dispatch. Integer expressions use
-     `pyrt::Val` operations with checked int64-sized cases and BigInt
-     promotion; they are not currently emitted as raw C++ integer locals.
+     `double`/`bool`, without value-tag dispatch. Integer expressions
+     normally use `pyrt::Val` operations with checked int64-sized cases and
+     BigInt promotion. A separate guarded int64 specialization is available
+     for restricted, proven-safe integer bodies; out-of-range inputs or
+     arithmetic overflow fall back to the generic `Val` path.
    - Anything whose type can vary at runtime (the common case for function
      *parameters*, since the same function can be called with different
      argument types at different call sites, exactly like real Python) is
@@ -263,11 +283,14 @@ constructs with examples.
      kind on every path, it emits a second overload and rewires matching
      call sites to it. `float`/`bool` parameters and returns use native
      `double`/`bool`; Python `int` parameters, locals, and returns remain
-     boxed as `pyrt::Val` throughout the specialized body. Integer arithmetic
-     uses checked small-integer helpers that preserve arbitrary-precision
-     promotion. Calls using keyword, default, spread, or mismatched argument
-     shapes/kinds stay on the generic overload and are excluded from narrow
-     fast-path return-kind inference.
+     boxed as `pyrt::Val` in this ordinary `_fast` overload, and checked
+     helpers preserve BigInt promotion. Separately, a restricted guarded
+     `_i64` body may use raw int64 locals when the body is proven safe; large
+     inputs or checked overflow fall back to the generic function. The
+     recognized ctypes `c_int` accumulation shape also bounds the worst-case
+     sum before native calls. Calls using keyword, default, spread, or
+     mismatched argument shapes/kinds stay on the generic overload and are
+     excluded from narrow fast-path return-kind inference.
      The analysis supports direct/mutual-recursive kind propagation where
      the types qualify; the generic `pyrt::Val` function is retained as the
      fallback. A `def` that's
@@ -278,11 +301,14 @@ constructs with examples.
      a `lambda`, is instead captured as a `std::function` closure value.
 4. The selected C++23 compiler builds the generated program. GCC's usual
    portable/native profiles are `-O2 -flto` and
-   `-O3 -march=native -flto -funroll-loops`; Clang uses `-O2` and
-   `-O3 -march=native -funroll-loops`, while MSVC uses `/O2`. The native
-   `-march=native` profile is specific to the build machine's CPU and
-   should not be distributed as a portable binary. See section 5 for
-   compiler discovery and section 6 for the exact CLI.
+   `-O3 -march=native -flto -funroll-loops`; Linux host-native GCC/Clang
+   builds also use `-fno-plt` to avoid PLT stubs on imported calls. Clang's
+   native profile uses `-O3 -march=native -flto -funroll-loops`; Clang-CL uses
+   Clang's `-O3`/host-CPU options. MSVC uses `/O2 /GL /Gy /Gw` with
+   `/LTCG /OPT:REF` at link time. Cross-Windows builds omit the ELF-only
+   flag. The native `-march=native` profile is specific to the build
+   machine's CPU and should not be distributed as a portable binary. See
+   section 5 for compiler discovery and section 6 for the exact CLI.
 
 ## 4. Measured performance
 
@@ -319,32 +345,46 @@ assuming there is no speed regression.
 ### Linux / macOS
 
 ```sh
-make native                     # builds build/pytocppiler
+make native                     # maximum local-speed build/pytocppiler
+make portable                   # architecture-neutral build/pytocppiler-portable
 ./build/pytocppiler --help
 make test                       # differential suite (default reference: python3)
 make test PYTHON=/path/to/python3.15
 make test-python315-grammar PYTHON=/path/to/python3.15
 ```
 
+The default `native` profile uses `-O3 -march=native -mtune=native -flto
+-funroll-loops` (GCC and Clang). It is tuned for the build machine and may
+not run on older/different CPUs. `make portable` instead uses `-O2 -flto`
+and emits a separate architecture-neutral executable; it requires a working
+LTO linker plugin, or can be overridden with `make portable PORTABLE_OPT=-O2`.
 The Makefile selects GCC first, then Clang. Set `CXX=/path/to/compiler`
-(or pass `make CXX=/path/to/compiler`) to explicitly choose the compiler
-used to build PyToCp-Piler itself. A C++23-capable compiler and standard
-library are required. The Makefile build currently supports GCC and Clang;
+(or pass `make CXX=/path/to/compiler`) to choose one explicitly. A C++23-capable
+compiler and standard library are required. The Makefile supports GCC/Clang;
 use the Windows build script for MSVC.
 
 ### Windows
 
 ```bat
-build.bat
+build.bat                          rem maximum local-speed build
 build\pytocppiler.exe --help
+build.bat --portable               rem architecture-neutral optimized build
 ```
 
 `build.bat` honors `CXX`, then searches GCC/MinGW, Clang, Clang-CL, and
 MSVC, in that order. If none is found it prompts for a compiler path.
 MSVC should be run from a Visual Studio Developer Command Prompt so its
 headers and linker are initialized. GCC/Clang builds use `-std=c++23`;
-MSVC/Clang-CL builds request `/std:c++latest`. MinGW's GCC build links
-`libstdc++exp` for its `std::print`/`std::println` implementation.
+MSVC/Clang-CL builds request `/std:c++latest`. The default local-speed
+profile uses GCC `-O3 -march=native -mtune=native -flto -funroll-loops`,
+Clang's `-O3` host-CPU profile, and MSVC `/O2 /GL` with `/LTCG` at link time. Clang-CL uses Clang's native CPU tuning. `--portable` avoids
+machine-specific CPU flags. MinGW's GCC build links `libstdc++exp` for its
+`std::print`/`std::println` implementation. These are aggressive, semantics-
+preserving defaults—not every compiler switch: `-Ofast`/fast-math can change
+floating-point behavior, and forcing every unroll/vectorization switch can
+make a program slower or larger. `/O2` is MSVC's speed-optimization level;
+MSVC has no `/O3` equivalent. For workload-specific maximums, benchmark a
+representative workload and use profile-guided optimization (PGO).
 
 The optional quick build uses `-O0` to shorten compile time while editing
 the compiler itself:
@@ -361,7 +401,8 @@ It produces a slower PyToCp-Piler executable than the normal optimized
 build; it does not change the generated program's requested optimization
 profile. The compile/runtime trade-off depends on the machine, compiler,
 and workload, so this guide makes no fixed timing-ratio claim. Use the
-normal build for everyday use and benchmarks.
+normal native build for local speed and benchmarks, or the portable profile
+when sharing the compiler executable across machines.
 
 ### Compiler discovery for generated programs
 
@@ -545,6 +586,27 @@ storage only where type analysis can prove it safe. Python `int` stays in
 still use checked int64-sized cases before promoting to BigInt. See section
 3 for the current fast-path boundary.
 
+### 8.1.1 Source encoding and Unicode identifiers
+
+File-backed Python sources are decoded before tokenization. The implemented
+PEP 263 profile recognizes cookies on the first line or, when the first line
+is blank/comment-only, the second line; it supports UTF-8 with or without a
+UTF-8 BOM, ASCII, ISO-8859-1/Latin-1, and Windows-1252. A BOM/cookie conflict,
+invalid bytes in the declared codec, and NUL source bytes are diagnosed.
+Other codecs supported by CPython's codec registry (including UTF-16/32 and
+many legacy encodings) are explicitly outside this decoder profile and are
+rejected rather than misread as UTF-8. The `check`, `inspect`, main-file, and
+imported-module paths share this decoding step.
+
+Identifiers are tokenized using generated Unicode 17.0.0 XID tables, then
+normalized to NFKC after raw-spelling hard-keyword classification. Columns
+advance by Unicode code point. The differential fixtures cover normalization,
+soft-keyword spellings, Unicode names in several contexts, and the supported
+source-encoding subset (`examples/python315_unicode_identifiers.py` and
+`examples/python315_source_encoding_*.py`). This targeted coverage does not
+verify every Unicode identifier-bearing grammar context or the full PEP 263
+codec set; see `docs/PYTHON_3_15_2_GRAMMAR_COVERAGE.md` for the current audit.
+
 ### 8.2 Operators
 
 | Category     | Operators                                   | Notes |
@@ -614,30 +676,17 @@ del my_list[2]        # item deletion
 del my_dict["key"]    # KeyError if missing, matching CPython
 del my_list[1:3]      # slice deletion
 ```
-Deleting a plain local variable name (`del x`) is now also supported, for
-an ordinary function-local (one that's assigned somewhere in the enclosing
-function - any name `UnboundLocalError` detection already bound-tracks,
-see section 9 item 4): it reuses that exact same `__ub_<name>` bound-flag
-mechanism, so a read after `del x` - or a second `del x` on an
-already-deleted name - raises `UnboundLocalError` exactly like CPython,
-and a later re-assignment rebinds the name completely normally. Still not
-supported (a disclosed, deliberate narrowing, not a silent difference): a
-module-level global (this engine's module scope is deliberately excluded
-from bound-tracking entirely - real CPython's post-`del` read there raises
-a different exception, `NameError`, not `UnboundLocalError`, a larger,
-separate, still-open gap - see section 9 item 4), a function
-parameter/`*args`/`**kwargs` name (no bound-flag exists for one - an
-ordinary read never needs one, since a parameter is always bound the
-instant the function starts), or a `global`/`nonlocal`-declared name or a
-nested `def`'s own name (both excluded from the flag mechanism for the
-same closure-boundary reasons as `UnboundLocalError` detection itself) -
-all four raise a clear compile-time diagnostic rather than silently doing
-the wrong thing. Item/slice deletion (the overwhelmingly common real-world
-use of `del`) remains fully supported either way. See
-`examples/del_name.py` for the full differential-tested coverage (basic
-delete-then-read, double-delete, delete-before-any-assignment, multiple
-comma-separated targets, after a loop accumulator, and inside an `if`
-block).
+Deleting a plain variable name (`del x`) is supported for tracked ordinary
+function locals and statically-known module globals (including a module name
+rebound through a `global x` declaration). Local deletion clears the
+`__ub_<name>` flag, so a read after `del x` - or a second `del x` - raises
+`UnboundLocalError`; module deletion clears the module binding flag, so the
+corresponding later read raises `NameError`. Re-assignment marks the binding
+present again. Deleting a parameter/`*args`/`**kwargs`, a `nonlocal` name, a
+function-local nested `def` name, or a plain direct top-level function name
+is still rejected with a compile-time diagnostic rather than silently
+miscompiled. Item/slice deletion remains supported. See `examples/del_name.py`
+and `examples/module_global_binding.py` for differential-tested cases.
 
 Chained assignment is supported for any mix of simple/subscript/slice
 targets:
@@ -817,7 +866,7 @@ session; fixed here to match reality.)
 def add(a, b):
     return a + b
 
-def greet(name, greeting="Hello"):   # default evaluated fresh per call
+def greet(name, greeting="Hello"):   # default evaluated once when def runs
     return f"{greeting}, {name}!"
 
 def total(*args, **kwargs):
@@ -840,13 +889,12 @@ Supported:
 - Nested function definitions with real closures — including a `def`
   nested inside an `if`/`for`/`while` block, not just directly inside
   another function.
-- Default argument values. For a plain top-level `def`, evaluated **per
-  call** (matches real Python's semantics for immutable defaults). For a
-  closure (a `lambda`, or any `def` nested inside a function/`if`/`for`/
-  `while` block, captured as a first-class value), each default is instead
-  evaluated exactly **once, at the moment that specific closure instance is
-  created**, matching CPython's real timing — see section 8.5 for why this
-  distinction matters and what it enables.
+- Default argument values. Each supported definition evaluates its
+  defaults exactly **once, left-to-right, when the `def`/`lambda` statement
+  executes**. Plain module-level functions store those values in module
+  slots; closures capture the values when each closure instance is created.
+  Mutable defaults remain shared between calls, matching CPython. See
+  `examples/top_level_default_semantics.py` and section 8.5.
 - `*args` (collected into a `tuple`), `**kwargs` (collected into a `dict`).
 - Keyword arguments at call sites: `add(a=1, b=2)`, mixed positional+keyword.
 - Positional-only (`def f(a, b, /, c):`) and keyword-only (`def f(a, *,
@@ -1371,18 +1419,40 @@ list(x for x in xs)                       # generator expression, explicit paren
 [[y for y in range(x)] for x in range(4)]              # nesting
 ```
 
-A `for` clause iterating `range(...)` uses the same specialized
-BigInt-counter loop as a plain `for` statement. It avoids constructing and
-dispatching a general iterator on each step, while retaining arbitrary-
-precision Python integer semantics for the bounds and counter.
+A `range(...)` clause in a list/set/dict comprehension, or in a generator
+expression after its first clause, uses the same specialized BigInt-counter
+loop as a plain `for` statement. It avoids general-iterator dispatch while
+retaining arbitrary-precision Python integer semantics. A genexp's outermost
+`range(...)` source still goes through the ordinary range builtin; the
+current range-memory limitation is noted below.
 
-A generator expression (`(x for x in it)`) is still eagerly materialized
-as a real `list` under the hood — a disclosed narrowing specific to this
-syntax. It differs if code inspects the expression's type or relies on
-one-shot laziness/infinite sequences. This does **not** describe the whole
-iterator system: generator functions (`yield`), custom iterators, built-in
-iterator producers, and loop/comprehension consumers are pull-based and can
-be lazy. See sections 8.10-8.11 and `examples/live_iterator_semantics.py`.
+A generator expression (`(x for x in it)`) is a true lazy, one-shot
+`generator` iterator. Python evaluates the outermost iterable and acquires
+its iterator when the expression is created; later clauses, filters, lambda
+definitions, and result expressions run only as the consumer requests values.
+The loop targets live in the generator's implicit scope, and captured local
+variables use shared cells so the generator can outlive its creating function
+and still observe later rebinding. Starred PEP 798 results are expanded
+incrementally as well. PEP 572's comprehension restrictions are enforced:
+walrus targets cannot rebind an enclosing/current comprehension iteration
+variable, and assignment expressions are rejected inside comprehension
+iterable expressions. The differential coverage for timing, scope, nested
+clauses, captured cells, lambdas/defaults, walrus/global/nonlocal binding, and
+starred results is in `examples/generator_expression_laziness.py`; targeted
+compile-time checks also live in `tests/run_python315_syntax_tests.sh`.
+
+This laziness applies to the generator expression, not necessarily to its
+source iterable: the current `range(...)` builtin still constructs a list, so
+`(x for x in range(n))` inherits that separate range-memory limitation. Use a
+lazy source such as `itertools.count()` when an unbounded or very large source
+is needed. Async generator expressions (`async for` clauses or deferred
+`await` expressions in a genexp body) are still rejected with an explicit
+diagnostic. An `await` in the outermost iterable is evaluated immediately in
+the surrounding async function, and the resulting genexp is an ordinary
+synchronous generator. This does **not** affect lazy generator functions,
+custom iterators, built-in iterator producers, or the
+pull-based consumers documented in sections 8.10-8.11 and
+`examples/live_iterator_semantics.py`.
 
 **CPython 3.15 / PEP 798 result unpacking** is supported in comprehensions:
 
@@ -1390,28 +1460,37 @@ be lazy. See sections 8.10-8.11 and `examples/live_iterator_semantics.py`.
 flat = [*items for items in groups]       # flatten iterables into a list
 unique = {*items for items in groups}     # flatten, then deduplicate
 merged = {**mapping for mapping in maps}  # merge mappings; later keys win
-g = (*items for items in groups)          # same eager generator-expression narrowing above
+g = (*items for items in groups)          # lazy generator; each items iterable is expanded on demand
 sum(*items for items in groups)            # bare generator-expression argument
 ```
 
 The unpacked result expression is evaluated once per innermost pass. `*`
 results are expanded through the runtime iterable protocol; `**` currently
-requires the engine's dictionary value type. Asynchronous comprehension
-clauses and `async for` pull one awaited `__anext__` result per body pass;
-they do not drain the async iterator before running the body. This does not
-turn a generator expression into a true lazy iterator or add async
-generator-expression support. The CPython 3.15 differential fixture is
-`examples/python315_unpack_comprehensions.py`.
+requires the engine's dictionary value type. Asynchronous list/set/dict
+comprehension clauses await one `__anext__` result per body pass; they do not
+drain the async iterator before running the body. Asynchronous generator
+expressions remain explicitly unsupported. The CPython 3.15 differential
+fixture for PEP 798 comprehension unpacking is
+`examples/python315_unpack_comprehensions.py`; the lazy-generator-expression
+fixture is `examples/generator_expression_laziness.py`.
 
-A comprehension's `for`-target variable(s) leak into the enclosing function
-(or module) scope, exactly like this engine's plain `for` loops already do
-— **not** CPython 3's true isolated per-comprehension scope. In practice
-this only matters if you reuse the same name for something else right after
-the comprehension and expect it to be unaffected; shadowing an *existing*
-outer variable of the same name is also a behavioral difference from real
-Python (CPython would restore the outer variable's prior value after the
-comprehension; this engine leaves the comprehension's last-iterated value
-in place instead). See `examples/comprehensions.py`.
+Each list/dict/set comprehension has its own implicit scope: iteration
+targets, including unpacked targets, do **not** leak into the containing
+function or module, a surrounding comprehension, or a generator-expression
+scope. The leftmost iterable is evaluated in the enclosing scope before the
+comprehension's local targets take effect; later iterables, filters, and the
+result/key/value expressions use the comprehension scope. Closures capture
+comprehension targets through their own shared cells. Assignment-expression
+(walrus) targets in a comprehension body still bind to the nearest real
+function/module scope, with declared `global`/`nonlocal` behavior preserved;
+PEP 572 still rejects rebinding any active comprehension target and walruses
+inside an iterable expression. Plain `for`-statement targets continue to
+follow their separate, intentionally leaking behavior. Differential coverage
+for target isolation, same-name nested comprehensions, outer-iterable order,
+closures, and walrus binding is in
+`examples/comprehension_scope_isolation.py`; existing lambda and lazy-genexp
+regressions remain in `examples/comprehension_lambda_freshness.py` and
+`examples/generator_expression_laziness.py`.
 
 A `lambda` written directly inside a comprehension's element/value
 expression, filter condition, or iterable is now recreated fresh on every
@@ -1695,10 +1774,13 @@ two-argument default-suppressing form and `StopIteration` propagation),
   iterators detect size changes. The materializers tested here include
   iterable-pair `dict` construction/`update`, `list.extend`, set updates,
   bytes construction, and staged `bytearray.extend` validation.
-- Generator expressions remain the explicit eager-list exception described
-  in section 8.8. As with other still-evolving runtime areas, uncommon
-  mutation/error-message combinations outside the regression matrix may
-  differ from CPython; see `examples/live_iterator_semantics.py` and
+- Generator expressions are lazy, one-shot iterators; their evaluation
+  timing and implicit target scope are different from list/set/dict
+  comprehensions. The focused CPython differential is in
+  `examples/generator_expression_laziness.py`. As with other still-evolving
+  runtime areas, uncommon mutation/error-message combinations outside the
+  regression matrix may differ from CPython; see
+  `examples/live_iterator_semantics.py` and
   `examples/async_iterator_laziness.py` for the persistent checks.
 
 See `examples/classes.py` for a complete, CPython-byte-for-byte-verified
@@ -2431,6 +2513,59 @@ identical to real CPython 3.13 by `tests/run_tests.sh`.
   does real concurrency, confirmed" rather than "every corner of
   `asyncio` is covered."
 
+### 8.17 Generators, async generators, and yield expressions
+
+Synchronous generator functions are lazy C++20 coroutines, returned as
+pull-based iterator values. Creating one does not execute its body; each
+`next()`/`for` pull resumes it only until its next yield. Ordinary `yield`
+and supported `yield from` expressions are lowered into ordered suspension
+statements so they can be used in broader expression positions without
+placing `co_yield` inside a generated C++ expression lambda. The
+CPython-differential fixtures cover yield values in arithmetic,
+boolean/ternary/chained-comparison expressions, function arguments,
+f-strings, comprehensions' leftmost iterable, subscript indices,
+assignment/attribute/slice targets, augmented assignment, `assert`,
+`if`/`while` conditions, `for` iterables, nested-definition defaults,
+decorators, `with` context expressions, match guards, and
+`raise ... from ...` causes. Yields inside `except` suites are emitted after
+the C++ handler closes, avoiding C++'s prohibition on coroutine suspension
+inside a `catch` handler while preserving Python's clause behavior.
+
+A generator's `.send(value)` is supported: the sent value becomes the
+result of the suspended ordinary `yield` expression. Sending a non-`None`
+value before the first yield is rejected like CPython. The focused fixtures
+are `examples/yield_expression_semantics.py`,
+`examples/yield_expression_positions.py`,
+`examples/yield_definition_contexts.py`, and
+`examples/while_yield_expression.py`.
+
+An `async def` containing `yield` creates a lazy async-generator object.
+`await generator.__anext__()` and `await generator.asend(value)` resume it
+incrementally; `async for` also awaits one item at a time. Its body is
+idle until the first request, and `await` may suspend between yields. The
+CPython 3.15.2 differential fixtures are
+`examples/async_generator_laziness.py` and
+`examples/async_generator_yield_expression.py`.
+
+**Post-feature validation against the pinned CPython 3.15.2 oracle:** all
+123 root-level differential fixtures passed (0 failed, 0 skipped), including
+the new async-generator and yield-position regressions. The Unicode-identifier
+and source-encoding helper tests, all 23 `sys.exit` boundary cases, and the
+native ctypes FFI differential also passed. This is the post-feature result;
+the earlier 117-fixture count was only a pre-feature baseline.
+
+**Current generator narrowings:** `yield from` is lowered lazily and its
+`StopIteration.value` can feed the supported expression-result positions
+(including the nested arithmetic case in `yield_expression_semantics.py`),
+but its pull-based delegation does not forward `.send()` values to the
+delegate. `.throw()`/`.close()` and async-generator `.athrow()`/`.aclose()`
+are not implemented, and abandoning a suspended generator does not inject
+`GeneratorExit` or run Python-level close cleanup. Unsupported expression
+contexts still receive a compiler diagnostic rather than emitting an
+unlowered `co_yield`. Generator expressions (section 8.8) are also lazy
+one-shot iterators; their returned `generator` objects share the unsupported
+`.throw()`/`.close()` and `GeneratorExit` cleanup limitations.
+
 ---
 
 ## 9. Scope & honest limitations
@@ -2456,75 +2591,69 @@ as a blanket compatibility guarantee. Known narrowings:
    when the callee is a statically-known function name - only truly
    dynamic callees pay for the dispatch. See `examples/lambda.py` and
    `examples/map_filter.py`, and section 8.5.
-3. **Default-argument timing is only partially CPython-compatible.** A
-   plain module-level `def` currently evaluates its default expressions
-   per call rather than once when the `def` statement executes. Literal
-   defaults usually hide the difference, but side effects, mutable defaults,
-   or expressions reading changing globals can expose it. For nested `def`s
-   and lambdas, defaults are evaluated once when each closure instance is
-   created; loop- and comprehension-created closures get fresh defaults at
-   the correct iteration. The comprehension-lambda freshness regression is
-   covered by `examples/comprehension_lambda_freshness.py`; top-level `def`
-   timing remains open.
-4. **FIXED.** `UnboundLocalError` detection: every ordinary function-local
-   gets a companion `bool __ub_<name>` flag (declared in `declareIfNeeded`,
-   skipped for module scope), set `true` by every write (`markBound`) and
-   checked by every read (`checkedRead`, which emits
-   `pyrt::requireBound(__ub_<name>, v_<name>, "<name>")` — see that runtime
-   function's doc comment in `runtime/pyrt.hpp`). Covers plain assignment
-   (including tuple/star-unpack), chained assignment, augmented assignment
-   (`x += 1`, all native/overflow-checked/dynamic branches), `for`-loop and
-   comprehension targets (including the specialized `range()` loops),
-   the walrus operator, and `with ... as name:` (which desugars to a plain
-   assignment already covered by that mechanism). Verified against real
-   CPython for both known failure shapes: a local-only premature read
-   (`print(x); x = 1`) and a `x += 1` on a name that shadows a module-level
-   global without a `global` declaration — both now raise
-   `UnboundLocalError: cannot access local variable '<name>' where it is
-   not associated with a value`, matching CPython exactly (previously the
-   second case crashed with a wrong `TypeError: unsupported operand
-   type(s) for +: 'NoneType' and 'int'`). See `examples/unbound_local_error.py`
-   (part of the 84/84-clean regression suite) for the full differential
-   test, covering both failure shapes plus every legitimate
-   bound-before-read pattern (loop accumulators, branch-then-merge,
-   comprehensions, nested closures via `nonlocal`, `except ... as e:`,
-   `with ... as`) to guard against false-positive `UnboundLocalError`s.
-   **Known, deliberately out-of-scope sub-gaps:** (a) a `global`/
-   `nonlocal`-declared name is never flag-tracked in the function that
-   declares it (its real storage lives in a different C++ scope — the
-   module scope, or an enclosing function's frame via the existing boxed-
-   capture mechanism — sharing a bound-flag across that boundary was left
-   unimplemented); (b) a nested `def`'s own name (its `Closure` cell uses
-   a separate, not-yet-instrumented mechanism); (c) module-level
-   (not-function-local) premature reads still don't raise anything
-   (real CPython raises `NameError` there, a different and still-
-   unaddressed gap, not `UnboundLocalError` — confirmed via direct CPython
-   comparison); (d) real Python's implicit "`except ... as e:` unbinds `e`
-   again once the clause ends" behavior is not modeled (a read of `e`
-   *after* its own `except` block, if it happens to be a tracked local
-   elsewhere in the function, is not re-flagged unbound).
+3. **Definition-time default evaluation — core behavior fixed.** Each
+   supported plain module-level `def` now evaluates defaults once, in
+   parameter order, when execution reaches the definition; nested `def`s and
+   lambdas already freeze defaults when each closure instance is created.
+   Mutable default objects are shared across calls, and a failed evaluation
+   does not partially commit a new set of defaults. Verified against CPython
+   by `examples/top_level_default_semantics.py` and
+   `examples/comprehension_lambda_freshness.py`. This closes the evaluation-
+   timing gap; it does not claim CPython's full function-object introspection
+   or mutation surface.
+4. **FIXED for ordinary function locals and tracked module bindings.**
+   Every ordinary function-local gets a companion `bool __ub_<name>` flag,
+   set `true` by writes and checked by reads through `pyrt::requireBound`;
+   a premature local read raises CPython-compatible `UnboundLocalError`.
+   Statically-known module variables have a separate
+   `pyrt_global_bound_<name>` flag: C++ storage is hoisted, but the flag is
+   set only when the binding statement executes, and reads go through
+   `pyrt::requireGlobalBound` to raise `NameError` before binding and after
+   `del`. Function-level `global x` reads/writes/deletes use that same module
+   flag. Both paths cover assignments, destructuring, chained and augmented
+   assignment, loop/comprehension targets, and walrus writes where those
+   names are represented by tracked storage. See
+   `examples/unbound_local_error.py` and `examples/module_global_binding.py`.
+   The latter tests module-level and function reads before assignment,
+   including an explicitly `global`-declared read, global writes, module/global
+   deletion (including delete-before-bind), and rebinding against CPython 3.15.2.
+   The 101-example differential corpus passed against CPython 3.15.2 in
+   sequential batches after this change; the expanded module-global fixture
+   was re-run separately and passed.
+   **Remaining binding-state gaps:** (a) `nonlocal` closure flags are not
+   shared across nested function frames; (b) a function-local nested `def`'s
+   own `Closure` cell is not tracked; (c) plain direct top-level `def` names
+   and lowered class names use special static representations rather than
+   module-variable storage, so their early-binding behavior still needs
+   separate implementation; (d) names never declared anywhere in the
+   transpilable source are generally diagnosed during transpilation rather
+   than producing a runtime `NameError`; (e) real Python's implicit
+   "`except ... as e:` unbinds `e` again once the clause ends" behavior is
+   not modeled (a later read of `e` is not re-flagged unbound).
 5. Function parameters and return values normally use the dynamic
    `pyrt::Val` representation. Eligible top-level functions may also get a
    specialized `double`/`bool` overload when whole-program call-site and
-   return-kind analysis proves the supported shape. Functions that rebind a
-   parameter stay on the generic path so Python's dynamic reassignment
-   semantics are preserved. Python `int` values remain boxed and arbitrary
-   precision; inference uncertainty can miss an optimization but does not
-   narrow integer semantics.
+   return-kind analysis proves the supported shape. A narrower guarded
+   int64 body may be emitted for proven integer-only shapes; values outside
+   int64 or checked arithmetic overflow fall back to the generic function.
+   Functions that rebind a parameter stay on the generic path so Python's
+   dynamic reassignment semantics are preserved. The ordinary Python `int`
+   semantics remain arbitrary-precision; inference uncertainty can miss an
+   optimization but does not narrow them.
 6. `range(...)`-based `for` loops and range-based comprehensions use a
    specialized BigInt-counter loop to avoid constructing a general iterator
    for each element. The counter still uses arbitrary-precision integer
    operations; iterating a `list`/`dict`/`set`/`str` uses the general
    container-iteration path.
 7. List/dict/set comprehensions and generator expressions are supported
-   (see section 10 below), but with two disclosed narrowings vs. real
-   Python: (a) a comprehension's `for`-target variable(s) leak into
-   the enclosing function/module scope rather than getting CPython 3's
-   true isolated per-comprehension scope (matching how this engine's plain
-   `for` loops already behave); (b) a generator expression is eagerly
-   materialized as a real `list`, so its type, timing, and infinite-sequence
-   behavior differ. Generator functions (`yield`) and custom/built-in
-   iterator values are lazy and pull-based; see sections 8.10-8.11.
+   (see section 8.8 and section 10 below). Each eager comprehension now has
+   an isolated target scope; the first iterable runs in the enclosing scope,
+   while body walruses still bind to the nearest real function/module scope.
+   Generator expressions use their own implicit scope and remain lazy,
+   one-shot iterators. Nested eager comprehensions have separate scopes too.
+   Async generator expressions remain unsupported. Generator functions
+   (`yield`), custom iterators, and built-in iterator producers are also lazy
+   and pull-based; see sections 8.10 and 8.17.
 8. ~~No `try`/`except`/`raise`~~ — **fixed**: `try`/`except`/`else`/
    `finally`, bare/multi-type/`as`-binding `except`, and `raise`/bare
    `raise` (re-raise) are all supported, matching CPython's exact catching/
@@ -2535,7 +2664,7 @@ as a blanket compatibility guarantee. Known narrowings:
    traceback (it prints one `Type: message` line). `match`/`case`,
    `with`/context managers, generator functions, `async`/`await`, and
    `except*` are implemented, each with the detailed narrowings in sections
-   8.3, 8.13, 8.14, and 8.16. Custom exception classes still do not use
+   8.3, 8.13, 8.14, 8.16, and 8.17. Custom exception classes still do not use
    the normal class identity/MRO for raise/catch; exception-group splitting
    is partial. Imports support flat modules but not package/dotted module
    resolution or automatic per-module namespaces (section 8.12).
@@ -2554,6 +2683,19 @@ This section is a running changelog of real gaps found and fixed, kept so
 there's a complete record of what used to not work and how it was closed.
 (For the current, still-open gaps, see section 11.)
 
+- **Top-level default values and CPython 3.15.2 bytes-search error text:**
+  plain direct module-level `def` defaults are now evaluated once, in
+  parameter order, at the definition's execution point. Generated code
+  stages all values before committing them to persistent module slots, so a
+  failing default expression cannot partially replace the stored defaults;
+  mutable defaults retain shared-object behavior. The new
+  `examples/top_level_default_semantics.py` differential fixture covers
+  evaluation timing, mutable identity, changed globals, explicit overrides,
+  and left-to-right side effects. A full run against the pinned CPython
+  3.15.2 oracle found one additional bytes `find()` boundary-message
+  difference; `bytesSearchBound` now matches 3.15.2, and `bytes_test.py`
+  passes on rerun. This is not a claim of full CPython compatibility; see
+  sections 9 and 11 for remaining gaps.
 - **`sys` module shim, real `sys.exit()` process-exit semantics, dynamic
   `print(..., file=<runtime-chosen stream>)` dispatch, the Ellipsis
   (`...`) literal, nested/conditional `import`, cross-module `__all__`
@@ -3187,9 +3329,9 @@ there's a complete record of what used to not work and how it was closed.
   same `ValueError: base is not invertible for the given modulus` CPython
   does when no inverse exists; `chr`/`ord` handle the full Unicode code
   point range via UTF-8 encoding/decoding, not just ASCII. `enumerate`,
-  `zip`, `reversed`, `map`, and `filter` return lazy iterators rather than
-  lists; their consumers and the separate eager generator-expression
-  narrowing are documented in sections 8.10-8.11. See
+  `zip`, `reversed`, `map`, `filter`, and generator expressions return lazy
+  iterators rather than lists; their consumers are documented in sections
+  8.8 and 8.10-8.11. See
   `examples/builtins_batch.py` and `examples/live_iterator_semantics.py`.
   `iter()`/`next()` are also supported, along with `lambda`/first-class
   functions and the type-introspection builtins described earlier in this
@@ -3221,13 +3363,12 @@ there's a complete record of what used to not work and how it was closed.
   - `del container[key]` / `del container[a:b]` (item/slice deletion,
     including the exact `IndexError`/`KeyError` messages CPython raises).
     ~~Deleting a plain variable name (`del x`) is a disclosed narrowing -
-    not supported~~ — **FIXED** for an ordinary function-local, by reusing
-    the `UnboundLocalError`-detection bound-flag mechanism (see section 9
-    item 4 and this section's own `del` entry above for the exact scope
-    and remaining narrowings - module globals/parameters/`global`/
-    `nonlocal`/nested-`def` names still raise a clear compile error rather
-    than a silent difference). This bullet was left stale after that
-    later fix.
+    not supported~~ — **FIXED** for tracked function locals and module
+    globals, including a name routed through `global x`, by reusing the
+    binding-state flags (see section 9 item 4 and this section's `del`
+    entry above). Parameters, `nonlocal` names, function-local nested-`def`
+    names, and direct top-level free-function names still receive a clear
+    compile error for plain-name deletion rather than a silent difference.
   - `for`/`while` loops now support the `else` clause (runs only if the
     loop completed without `break`), with zero overhead for the loops
     that don't use it.
@@ -3333,13 +3474,13 @@ there's a complete record of what used to not work and how it was closed.
   mid-generator-body propagating out of the exact `next()` call that
   resumed it (catchable by an ordinary `try`/`except` around the
   consuming loop) - all now included in `examples/generators.py`'s
-  updated/expanded coverage. Disclosed, deliberate narrowings vs. real
-  CPython (unchanged from before, now documented against the new
-  model): `.send(value)`/`.throw()`/`.close()` are not implemented (a
-  generator is only ever consumed via the plain iterator protocol);
-  `GeneratorExit` is not injected into a generator abandoned mid-
-  iteration without being fully drained. Full suite re-run clean, no
-  regressions, 58/58.
+  updated/expanded coverage. The current generator protocol and placement
+  narrowings are documented in section 8.17: `.send(value)` now resumes
+  ordinary `yield` expressions, while `.throw()`/`.close()` and
+  `GeneratorExit`-based close cleanup remain unsupported. That earlier
+  implementation-stage full-suite result was 58/58; it predates the current
+  regressions and is not the post-feature result. Current validation is
+  recorded in section 8.17.
 
 - **`math` module added (near-universal real-world dependency that was
   previously 100% unsupported - `import math` unconditionally failed
@@ -3891,10 +4032,17 @@ there's a complete record of what used to not work and how it was closed.
     must transpile, multi-argument generic subscripts appearing OUTSIDE
     annotation position (`Literal["r", "w"]`, a runtime `X = Dict[str,
     int]` alias, `Callable[[int, str], bool]`). Deliberate, narrow
-    limitation: a `:`-slice component mixed into a multi-element
-    subscript (`arr[1:2, 3]`) is not supported - a rare shape even in
-    real numpy code, and orthogonal to every use case this fix targets.
-    Verified against CPython: `examples/multi_index_subscript.py`.
+    Subsequent work added PEP 646 starred index forms (`obj[*indices]`,
+    trailing commas, and ordinary/starred mixtures) and slice items inside
+    extended tuple indices (`obj[1:3, *indices]`). `ExprKind::Slice` and
+    `pyrt::K::Slice` retain bounds so a user-defined `__getitem__` receives
+    the slice object; built-in read slices continue through the runtime
+    slicing helper. Verified against CPython 3.15.2 in
+    `examples/python315_starred_subscripts.py`. The broader subscript
+    surface remains partial: complete extended-index store/delete target
+    coverage, every diagnostic edge, the full `slice` API, and constant-slice
+    identity are not yet fully verified. Representative user-defined
+    `__getitem__`, `__setitem__`, and `__delitem__` cases are covered.
   - A bare `@runtime_checkable` class decorator (from the new `typing`
     shim) is now accepted as a real no-op alongside the pre-existing
     `@unique`/`@total_ordering` bare-decorator allowances in
@@ -4079,7 +4227,8 @@ there's a complete record of what used to not work and how it was closed.
   `UnboundLocalError: cannot access local variable '<name>' where it is
   not associated with a value` — matching CPython's exact message — when
   the flag is false, else returns the value by reference unchanged). A
-  new `isBoundTracked()` helper centralizes every exclusion: module scope,
+  At this historical point, the new `isBoundTracked()` helper centralized
+  exclusions for local-only tracking: module scope,
   function parameters/`*args`/`**kwargs`, a name that's actually
   `global`/`nonlocal` in the checked scope (routed to a different C++
   scope's own storage via the existing `resolveOwnerScope` mechanism - a
@@ -4114,7 +4263,9 @@ there's a complete record of what used to not work and how it was closed.
   `UnboundLocalError`s, and is now part of the standard
   `tests/run_tests.sh` corpus. Full regression suite re-verified clean
   after this fix: **84/84 passing** (the pre-existing 83, confirmed zero
-  regressions, plus this new fixture).
+  regressions, plus this new fixture). Subsequent module-global binding-state
+  work added separate `NameError` flags for tracked module storage; see the
+  later module-global entry near the end of this changelog for current scope.
 - **`del <name>` (plain local-variable unbinding) — a disclosed, long-
   standing non-goal, now implemented for the common case.** Previously a
   clear compile-time diagnostic ("not supported yet"), since real
@@ -4130,17 +4281,12 @@ there's a complete record of what used to not work and how it was closed.
   normally afterwards (ordinary `markBound`), since the underlying
   native/`pyrt::Val` storage is never actually destroyed - this is pure
   flag bookkeeping, exactly matching this engine's existing "every local
-  hoisted once to function top" design. Scoped deliberately (and
-  disclosed, not silent) to exactly the names the bound-flag mechanism
-  itself tracks: an ordinary function-local assigned somewhere in that
-  function. Still a clear compile-time error, not a silent divergence,
-  for: a module-level global (module scope is deliberately excluded from
-  bound-tracking entirely - see section 9 item 4), a function
-  parameter/`*args`/`**kwargs` name (no bound-flag exists for one, since
-  an ordinary read of a parameter never needs one), or a `global`/
-  `nonlocal`-declared name or a nested `def`'s own name (both excluded
-  from the flag mechanism for the same closure-boundary-sharing reasons
-  already documented on `isBoundTracked`). Verified byte-for-byte against
+  hoisted once to function top" design. In this original local-only
+  implementation, plain-name deletion was scoped to ordinary
+  function-locals; module-global flags were added in a later change (see
+  the current module-global entry below). Parameters/`*args`/`**kwargs`,
+  `nonlocal` names, and nested `def` names were and remain outside this
+  local flag mechanism. Verified byte-for-byte against
   real CPython for: delete-then-read, a double `del` on the same name,
   `del` before any assignment ever ran, multiple comma-separated targets
   in one `del` statement, deleting a loop accumulator after the loop, and
@@ -4209,38 +4355,17 @@ there's a complete record of what used to not work and how it was closed.
     going through `cl.iter` as a whole expression), right before testing
     each `if` filter, and right before evaluating the element/dict-value
     expression.
-  - **The harder half**: three separate whole-program scope-building
-    passes walk the statement tree *before* codegen ever runs
-    (`collectLocalsOne` registers each nested `def`'s name as a local and
-    builds its child `ScopeNode`; `collectFreeRefs` computes each
-    scope's captured free variables; the `inferAll` sweep runs native-
-    type inference per function scope) - all three only know how to
-    recurse into a statement's *nested statement blocks* (an `if`/`for`/
-    `while` body, a nested `def`'s own body), never into a slot buried
-    inside one of that statement's *expressions*. Since these new hoisted
-    lists live inside `CompClause`/`Expr`, not as ordinary statement
-    siblings, none of the three would ever have found them without
-    changes. Added one new shared helper, `forEachComprehensionHoisted`
-    (built on a new generic `forEachSubExpr` expression-tree walker and a
-    const-safe `forEachExprOfStmt` enumeration of every expression field
-    a single statement can carry, mirroring the existing lambda-hoisting
-    pre-pass's own field list), and called it once at the top of each of
-    the three passes' per-statement loop - `collectLocalsOne` feeds found
-    hoisted lists through `collectLocals` (same enclosing scope, since a
-    comprehension never introduces its own Python scope in this engine -
-    matching its existing, disclosed "loop variable leaks into the
-    enclosing scope" narrowing), `collectFreeRefs` and `inferAll`
-    likewise recurse into them with the same scope. `resolveCaptures`
-    (closure-capture propagation) and `computeFastPaths` (top-level
-    free-function fast-path eligibility) needed no changes at all: the
-    former walks the already-built `ScopeNode` *tree* (parent/children
-    pointers), not the statement tree, so it transparently picks up any
-    child scope `collectLocalsOne` registered regardless of where in the
-    AST it was found; the latter already unconditionally excludes every
-    lambda-hoisted synthetic `def` (`isLambdaSynthetic`) from free-
-    function treatment regardless of its `topLevelStmt` flag, which this
-    change leaves `false` for a comprehension-hoisted def exactly like it
-    already was for one hoisted from inside any other nested block.
+  - **Scope-aware analysis**: comprehension-positioned hoists are routed to
+    the lexical scope where they execute. The leftmost iterable belongs to
+    the enclosing scope; later iterables, filters, targets, and result
+    expressions belong to that comprehension's implicit scope. The scope
+    preparation pass creates `ScopeNode`s for eager comprehensions before
+    local/free-reference analysis, and `collectLocalsOne`, `collectFreeRefs`,
+    and `inferAll` route hoisted lambda-def statements through those nodes.
+    `resolveCaptures` then handles closures over comprehension targets with
+    the same shared-cell machinery as function locals. Walrus targets are
+    deliberately recorded in the nearest real function/module scope rather
+    than in the synthetic comprehension scope.
   - **Verified byte-for-byte against CPython** for: a plain list/dict/set
     comprehension and a generator expression, each with a frozen-default
     lambda; a comprehension with multiple `for` clauses plus an `if`
@@ -4317,6 +4442,23 @@ there's a complete record of what used to not work and how it was closed.
   before moving the grammar target forward. The main test runner accepts a
   `PYTHON` override and skips these `python315_*` examples on older CPython
   versions rather than treating their expected syntax errors as regressions.
+- **Module-global binding-state checks — implemented in the pure-C++ path.**
+  Generated module storage is still hoisted for C++ visibility, but tracked
+  module-variable names now get a `pyrt_global_bound_<name>` flag that starts
+  false and is set by the source binding statement. Reads through module
+  storage call `pyrt::requireGlobalBound`, producing `NameError` before the
+  binding executes and after tracked `del`; assignments inside a function
+  with `global name` update the same flag. Integrated the flag with ordinary
+  assignments, destructuring, chained/augmented writes, loop and
+  comprehension targets, walrus expressions, and tracked module/global
+  deletion. Added `examples/module_global_binding.py` for early module and
+  function reads, global writes, deletion, and rebinding. The complete
+  101-example differential corpus passed against the pinned CPython 3.15.2
+  oracle in sequential batches; the expanded fixture also passed separately.
+  This covers names with generated module storage, not every Python global:
+  direct top-level free-function names and lowered class names still use
+  special representations, and undefined identifiers are generally rejected
+  during transpilation rather than looked up dynamically at runtime.
 
 ---
 
@@ -4429,17 +4571,13 @@ resurfaces.
   of recomputing it fresh inside the closure's body on every call - this
   now matches CPython's actual default-evaluation timing exactly for every
   closure instance, not just as an accidental side effect of local-vs-
-  global C++ capture semantics. (Top-level `def`s - plain, uniquely-
-  existing free C++ functions with no "instance" to freeze into - are
-  untouched by this and keep the existing, pre-existing-disclosed
-  per-call evaluation timing; this is a closures-only fix with zero
-  effect on, or risk to, the top-level fast-path performance machinery.)
-  **One narrower gap remains, disclosed in section 11.3 below:** a `lambda`
-  written directly as the element/value expression of a comprehension
-  (not a plain loop statement) is still hoisted to a single shared closure
-  instance for the whole comprehension rather than recreated fresh each
-  iteration, so this idiom still doesn't produce correct results there
-  (now a loud `TypeError` crash rather than a silently wrong number).
+  global C++ capture semantics. (Plain top-level `def`s were outside this closure-specific fix at the
+  time; their separate per-call timing gap was later closed with module-
+  level default slots, covered by `examples/top_level_default_semantics.py`
+  and section 9, item 3.)
+  A separate comprehension-lambda freshness gap was discovered later and
+  subsequently fixed; see section 11.3 and
+  `examples/comprehension_lambda_freshness.py`.
   Verified: the idiom now works correctly as a plain statement inside a
   `for`/`while` loop body at **both** true module top level and nested
   inside a function (previously only the function-nested case worked) -
@@ -4583,13 +4721,15 @@ unsupported behavior.
   `{k: v for k, v in pairs}`, `{x for x in lst if cond}`, and generator
   expressions (`sum(x for x in lst)`) all work, including multiple `for`
   clauses, multiple chained `if` filters, nested-unpack `for` targets, and
-  arbitrary nesting. A `range(...)` `for` clause uses a specialized
-  BigInt-counter loop. Two disclosed narrowings: comprehension `for`-targets
-  leak into the enclosing scope (matching this engine's
-  plain `for` loops, not CPython 3's isolated comprehension scope), and a
-  generator expression eagerly materializes a real `list` (while generator
-  functions and iterator objects themselves are lazy). See
-  `examples/comprehensions.py`.
+  arbitrary nesting. Eager-comprehension targets now live in a per-
+  comprehension implicit scope and do not leak into the containing
+  function/module or a neighboring comprehension. The first iterable still
+  runs in the enclosing scope; walruses in the body bind to the nearest real
+  function/module scope. `range(...)` clauses in list/dict/set comprehensions
+  and later generator-expression clauses use a specialized BigInt-counter
+  loop. Generator expressions use their own implicit scope and remain lazy,
+  one-shot iterators. See `examples/comprehensions.py` and
+  `examples/comprehension_scope_isolation.py`.
 - ~~**`enumerate()`**~~ — **FIXED**, see section 8.10.
 - ~~**`zip()`**~~ — **FIXED**, see section 8.10.
 - ~~**`lambda`**~~ — **FIXED**, and so is general first-class-function
@@ -4746,6 +4886,16 @@ unsupported behavior.
   (lazy-generator-backed, not OS-backed), and `collections` (`deque`,
   `defaultdict`, `Counter`, `OrderedDict`, `namedtuple`) are all already
   implemented - see this section's changelog entries above for each.
+- **Synchronous generator expressions — now lazy with an implicit target
+  scope.** The old eager-container lowering has been replaced by a
+  coroutine-backed one-shot iterator: the outer iterable and its iterator
+  are acquired immediately, while later clauses, filters, results, and
+  starred PEP 798 expansion run on demand. Local closures share cells across
+  suspension and escaped generator lifetimes; walrus/global/nonlocal binding
+  and the PEP 572 iteration-target/iterable restrictions are covered too.
+  Async generator expressions remain explicitly unsupported. Differential
+  regressions: `examples/generator_expression_laziness.py`, with syntax
+  boundary checks in `tests/run_python315_syntax_tests.sh`.
 
 ### 11.4 🟢 Common lower-urgency features (fixed issue history)
 
@@ -4754,16 +4904,15 @@ unsupported behavior.
   `str()`'d, matching CPython).
 - ~~**`del` statement**~~ — **FIXED**, item/slice deletion (`del lst[i]`,
   `del lst[a:b]`, `del d[key]`, exact `IndexError`/`KeyError` messages)
-  AND ~~plain-name unbinding (`del x`), a disclosed, deliberate non-goal~~
-  — **FIXED** too, for an ordinary function-local, now that the
-  `UnboundLocalError`-detection bound-flag mechanism (section 9 item 4)
-  exists to reuse: `del x` flips its `__ub_x` flag back off, so a read
-  afterwards (or a second `del x`) raises `UnboundLocalError` exactly like
-  CPython, and a later re-assignment rebinds it normally. A module-level
-  global, a parameter, or a `global`/`nonlocal`/nested-`def` name still
-  isn't supported (the same disclosed scope the bound-flag mechanism
-  itself has) - a clear compile-time error, not a silent divergence. See
-  `examples/del_name.py`.
+  AND plain-name unbinding. For tracked ordinary function locals, `del x`
+  clears `__ub_x`, so a later read or second delete raises
+  `UnboundLocalError`; for tracked module globals (including a name routed
+  through `global x`), it clears the module binding flag and later reads
+  raise `NameError`. Re-assignment rebinds the name. Parameters,
+  `nonlocal` names, function-local nested-`def` names, and direct top-level
+  free-function names remain unsupported for plain-name deletion and receive
+  a compile-time diagnostic. See `examples/del_name.py` and
+  `examples/module_global_binding.py`.
 - ~~**`for`/`while` ... `else`** clauses~~ — **FIXED**: runs only if the
   loop completes without `break`, with zero overhead for loops that don't
   use it (the tracking flag is only generated when an `else:` is present).
@@ -4965,11 +5114,12 @@ library is complete. For the current boundaries, see sections 9, 11.3, and
    and `key=` on `sorted`/`.sort`/`min`/`max` (including a builtin name as
    the key function) all at once, since they share the same underlying
    "a function is now a real callable value" mechanism.
-8. ~~Two correctness bugs found via adversarial lambda-area testing~~ —
+8. ~~Correctness bugs found via adversarial function/lambda testing~~ —
    **DONE**: the `for ... in range(...)` post-loop-variable-value bug, the
-   `def`/`lambda` self-named-default bug (plus its deeper per-call-vs-
-   once-at-creation semantic follow-up fix), and the `def`-nested-inside-
-   a-block compile crash — see section 11.1 for full detail on all three.
+   `def`/`lambda` self-named-default and closure-default-freezing issues,
+   the later top-level definition-time-default gap (section 9, item 3), and
+   the `def`-nested-inside-a-block compile crash — see sections 9, 11.1,
+   and 10 for the recorded fixes.
 9. ~~Remaining builtins (`isinstance`, `type`, `id`)~~ — **DONE**, see
    section 8.10 (`isinstance`/`type` now also recognize user-defined
    classes, see section 8.11). ~~Still not done: `iter`, `next`,
