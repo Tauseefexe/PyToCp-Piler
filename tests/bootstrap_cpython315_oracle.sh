@@ -33,14 +33,14 @@ if [ ! -f "$ARCHIVE" ]; then
     fi
 fi
 if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s  %s\n' "$SHA256" "$ARCHIVE" | sha256sum -c -
+    printf '%s  %s\n' "$SHA256" "$ARCHIVE" | sha256sum -c - >&2
 elif command -v shasum >/dev/null 2>&1; then
     found_sha="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
     if [ "$found_sha" != "$SHA256" ]; then
         echo "ERROR: SHA-256 mismatch for $ARCHIVE" >&2
         exit 1
     fi
-    echo "$ARCHIVE: OK"
+    echo "$ARCHIVE: OK" >&2
 else
     echo "ERROR: install sha256sum or shasum to verify the CPython source archive." >&2
     exit 2
