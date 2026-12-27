@@ -29,7 +29,7 @@ jobs:
         run: echo "PYTHON=$(JOBS=2 bash tests/bootstrap_cpython315_oracle.sh)" >> "$GITHUB_ENV"
 
       - name: Run syntax, helper, and 18-fixture differential suites
-        run: make test-python315-grammar CXX=g++ PYTHON="$PYTHON"
+        run: make test-python315-grammar CXX=g++-14 PYTHON="$PYTHON"
 
   windows-msvc-smoke:
     name: Windows · MSVC build and CLI smoke test
