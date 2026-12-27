@@ -39,22 +39,20 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Initialize MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
       - name: Build and smoke-test with MSVC
         shell: cmd
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALLDIR=%%i"
-          if not defined VSINSTALLDIR exit /b 1
-          echo VSINSTALLDIR=%VSINSTALLDIR%
-          set "VCVARSALL=%VSINSTALLDIR%\VC\Auxiliary\Build\vcvarsall.bat"
-          if not exist "%VCVARSALL%" exit /b 1
-          call "%VCVARSALL%" amd64
-          if errorlevel 1 exit /b 1
           set "CXX=cl.exe"
           echo VCToolsInstallDir=%VCToolsInstallDir%
           echo CXX=%CXX%
           where cl.exe
           if errorlevel 1 exit /b 1
-          echo int main() { return 0; } > "%TEMP%\ci_msvc_probe.cpp"
+          echo int main^(^) { return 0; } > "%TEMP%\ci_msvc_probe.cpp"
           cl.exe /nologo /std:c++latest /EHsc "%TEMP%\ci_msvc_probe.cpp" /Fe"%TEMP%\ci_msvc_probe.exe"
           if errorlevel 1 exit /b 1
           "%TEMP%\ci_msvc_probe.exe"
