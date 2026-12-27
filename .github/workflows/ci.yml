@@ -26,10 +26,7 @@ jobs:
             libncursesw5-dev tk-dev
 
       - name: Build pinned CPython oracle
-        shell: bash
-        run: |
-          PYTHON_PATH="$(JOBS=2 bash tests/bootstrap_cpython315_oracle.sh)"
-          printf 'PYTHON=%s\n' "$PYTHON_PATH" >> "$GITHUB_ENV"
+        run: echo "PYTHON=$(JOBS=2 bash tests/bootstrap_cpython315_oracle.sh)" >> "$GITHUB_ENV"
 
       - name: Run syntax, helper, and 18-fixture differential suites
         run: make test-python315-grammar CXX=g++-14 PYTHON="$PYTHON"
@@ -45,9 +42,9 @@ jobs:
       - name: Build and smoke-test with MSVC
         shell: cmd
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSINSTALLDIR=%%i"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALLDIR=%%i"
           if not defined VSINSTALLDIR exit /b 1
-          call "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          call "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64 -no_logo
           if errorlevel 1 exit /b 1
           set "CXX=cl.exe"
           echo CXX=%CXX%
