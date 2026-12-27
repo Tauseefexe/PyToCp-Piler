@@ -7,13 +7,22 @@ rem a Visual Studio Developer Command Prompt so its headers and linker are set u
 rem
 rem Requirements: a C++23-capable GCC, Clang, or MSVC toolchain.
 rem Usage:
-rem   build.bat                     builds build\pytocppiler.exe
-rem   build.bat examples\basics.py  builds, then runs PyToCp-Piler on the file
+rem   build.bat                            maximum local-speed build
+rem   build.bat --portable                  architecture-neutral optimized build
+rem   build.bat examples\basics.py         builds, then runs on the file
+rem   build.bat --portable examples\basics.py  portable build, then run on the file
 rem
 rem PyToCp-Piler accepts .py files only. .mx/.max are reserved for the future
 rem Max language and are rejected by this project.
 
 setlocal EnableExtensions EnableDelayedExpansion
+
+set "INPUT_FILE=%~1"
+set "PORTABLE_BUILD="
+if /I "%~1"=="--portable" (
+    set "PORTABLE_BUILD=1"
+    set "INPUT_FILE=%~2"
+)
 
 set "COMPILER="
 set "COMPILER_KIND="
@@ -72,12 +81,16 @@ if not defined COMPILER_KIND (
 
 echo Selected !COMPILER_KIND! compiler: !COMPILER!
 if /I "!COMPILER_KIND!"=="MSVC" (
-    "!COMPILER!" /Bv >nul 2>nul
+    set "MSVC_PROBE=%TEMP%\pytocppiler-msvc-probe-%RANDOM%"
+    >"!MSVC_PROBE!.cpp" echo int pytocppiler_msvc_probe;
+    "!COMPILER!" /nologo /std:c++latest /c /TP "!MSVC_PROBE!.cpp" /Fo"!MSVC_PROBE!.obj"
     if errorlevel 1 (
+        del /q "!MSVC_PROBE!.cpp" "!MSVC_PROBE!.obj" >nul 2>nul
         echo ERROR: MSVC was found, but its C++ environment is not initialized.
         echo Run build.bat from a Visual Studio Developer Command Prompt.
         exit /b 1
     )
+    del /q "!MSVC_PROBE!.cpp" "!MSVC_PROBE!.obj" >nul 2>nul
 ) else (
     "!COMPILER!" --version >nul 2>nul
     if errorlevel 1 (
@@ -86,28 +99,45 @@ if /I "!COMPILER_KIND!"=="MSVC" (
     )
 )
 
-set "SRC=src\lexer.cpp src\parser.cpp src\codegen.cpp src\main.cpp"
-set "OPT_GNU=-O2"
-set "OPT_MSVC=/O2"
+set "SRC=src\compiler\lexer.cpp src\compiler\parser.cpp src\compiler\codegen.cpp src\cli\main.cpp"
+rem Default is maximum sane local-speed build; native ISA binaries are not portable.
+set "OPT_GCC=-O3 -march=native -mtune=native -flto -funroll-loops"
+set "OPT_CLANG=-O3 -march=native -mtune=native -funroll-loops"
+set "OPT_CLANGCL=/O2 /clang:-O3 /clang:-march=native /clang:-funroll-loops"
+set "OPT_MSVC=/O2 /GL /Gy /Gw"
+set "LINK_MSVC=/link /LTCG /OPT:REF"
+set "BUILD_PROFILE=native local-only"
+if defined PORTABLE_BUILD (
+    set "OPT_GCC=-O2 -flto"
+    set "OPT_CLANG=-O2"
+    set "OPT_CLANGCL=/O2"
+    set "OPT_MSVC=/O2 /GL /Gy /Gw"
+    set "BUILD_PROFILE=portable"
+)
 if defined PYTOCPILER_QUICK (
-    set "OPT_GNU=-O0"
+    set "OPT_GCC=-O0"
+    set "OPT_CLANG=-O0"
+    set "OPT_CLANGCL=/Od"
     set "OPT_MSVC=/Od"
+    set "LINK_MSVC="
+    set "BUILD_PROFILE=quick"
 )
 if not exist build mkdir build
 
+echo Build profile: !BUILD_PROFILE!
 if /I "!COMPILER_KIND!"=="MSVC" (
     echo ==^> Building PyToCp-Piler ^(MSVC, !OPT_MSVC!^) ...
-    "!COMPILER!" /nologo /std:c++latest /EHsc /W4 !OPT_MSVC! /Iinclude %SRC% /Febuild\pytocppiler.exe
+    "!COMPILER!" /nologo /std:c++latest /EHsc /W4 !OPT_MSVC! /Iinclude %SRC% /Febuild\pytocppiler.exe !LINK_MSVC!
 ) else if /I "!COMPILER_KIND!"=="CLANGCL" (
-    echo ==^> Building PyToCp-Piler ^(Clang-CL, !OPT_MSVC!^) ...
-    "!COMPILER!" /nologo /std:c++latest /EHsc /W4 !OPT_MSVC! /Iinclude %SRC% /Febuild\pytocppiler.exe
+    echo ==^> Building PyToCp-Piler ^(Clang-CL, !OPT_CLANGCL!^) ...
+    "!COMPILER!" /nologo /std:c++latest /EHsc /W4 !OPT_CLANGCL! /Iinclude %SRC% /Febuild\pytocppiler.exe
 ) else if /I "!COMPILER_KIND!"=="GCC" (
-    echo ==^> Building PyToCp-Piler ^(GCC, !OPT_GNU!^) ...
+    echo ==^> Building PyToCp-Piler ^(GCC, !OPT_GCC!^) ...
     rem MinGW-w64's libstdc++ puts std::print/std::println in libstdc++exp.
-    "!COMPILER!" -std=c++23 -Wall -Wextra !OPT_GNU! -Iinclude %SRC% -o build\pytocppiler.exe -lstdc++exp
+    "!COMPILER!" -std=c++23 -Wall -Wextra !OPT_GCC! -Iinclude %SRC% -o build\pytocppiler.exe -lstdc++exp
 ) else (
-    echo ==^> Building PyToCp-Piler ^(Clang, !OPT_GNU!^) ...
-    "!COMPILER!" -std=c++23 -Wall -Wextra !OPT_GNU! -Iinclude %SRC% -o build\pytocppiler.exe
+    echo ==^> Building PyToCp-Piler ^(Clang, !OPT_CLANG!^) ...
+    "!COMPILER!" -std=c++23 -Wall -Wextra !OPT_CLANG! -Iinclude %SRC% -o build\pytocppiler.exe
 )
 if errorlevel 1 (
     echo Build FAILED.
@@ -115,19 +145,20 @@ if errorlevel 1 (
 )
 echo Built: build\pytocppiler.exe
 
-if "%~1"=="" (
+if not defined INPUT_FILE (
     echo.
     echo No input file given - only PyToCp-Piler was built.
     echo Run "build.bat path\to\file.py" to transpile, compile, and run a Python file.
+    echo Run "build.bat --portable" for an architecture-neutral compiler build.
     echo .mx and .max inputs are intentionally reserved for the future Max language.
     exit /b 0
 )
-if not exist "%~1" (
-    echo ERROR: input file "%~1" not found.
+if not exist "!INPUT_FILE!" (
+    echo ERROR: input file "!INPUT_FILE!" not found.
     exit /b 1
 )
 echo.
-build\pytocppiler.exe run "%~1"
+build\pytocppiler.exe run "!INPUT_FILE!"
 exit /b %errorlevel%
 
 :classify_compiler
